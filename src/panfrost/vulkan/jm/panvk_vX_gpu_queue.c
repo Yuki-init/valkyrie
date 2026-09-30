@@ -24,6 +24,7 @@
 #include "panvk_priv_bo.h"
 #include "panvk_queue.h"
 
+#include "vk_common_entrypoints.h"
 #include "vk_drm_syncobj.h"
 #include "vk_framebuffer.h"
 
@@ -31,7 +32,72 @@
 
 #include "drm-uapi/panfrost_drm.h"
 
-static void
+#include "util/libsync.h"
+
+/* Report a job the kernel flagged as failed (fault or scheduler timeout), and
+ * stop tracking the jobs once they have all signaled. */
+static VkResult
+panvk_queue_poll_job_errors_locked(struct panvk_gpu_queue *queue)
+{
+   simple_mtx_assert_locked(&queue->pending_jobs_lock);
+
+   if (queue->pending_jobs_fd < 0)
+      return VK_SUCCESS;
+
+   struct sync_file_info info = {0};
+   if (ioctl(queue->pending_jobs_fd, SYNC_IOC_FILE_INFO, &info))
+      return vk_queue_set_lost(&queue->vk, "SYNC_IOC_FILE_INFO failed: %m");
+
+   if (info.status < 0) {
+      close(queue->pending_jobs_fd);
+      queue->pending_jobs_fd = -1;
+      return vk_queue_set_lost(&queue->vk, "GPU job failed: %s",
+                               strerror(-info.status));
+   }
+
+   if (info.status == 1) {
+      close(queue->pending_jobs_fd);
+      queue->pending_jobs_fd = -1;
+   }
+
+   return VK_SUCCESS;
+}
+
+static VkResult
+panvk_queue_poll_job_errors(struct panvk_gpu_queue *queue)
+{
+   simple_mtx_lock(&queue->pending_jobs_lock);
+   VkResult result = panvk_queue_poll_job_errors_locked(queue);
+   simple_mtx_unlock(&queue->pending_jobs_lock);
+
+   return result;
+}
+
+/* Add the job we just submitted, whose fence is now in queue->sync, to the
+ * set of jobs we check for errors. */
+static VkResult
+panvk_queue_track_job(struct panvk_gpu_queue *queue)
+{
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+
+   int fd = -1;
+   if (pan_kmod_sync_export_file(dev->kmod.dev, queue->sync, &fd))
+      return vk_queue_set_lost(&queue->vk, "sync file export failed: %m");
+
+   simple_mtx_lock(&queue->pending_jobs_lock);
+
+   VkResult result = panvk_queue_poll_job_errors_locked(queue);
+   if (result == VK_SUCCESS &&
+       sync_accumulate("panvk", &queue->pending_jobs_fd, fd))
+      result = vk_queue_set_lost(&queue->vk, "sync file merge failed: %m");
+
+   simple_mtx_unlock(&queue->pending_jobs_lock);
+   close(fd);
+
+   return result;
+}
+
+static VkResult
 panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
                          struct panvk_cmd_buffer *cmdbuf,
                          struct panvk_batch *batch, uint32_t *bos,
@@ -41,10 +107,21 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
    struct panvk_physical_device *phys_dev =
       to_panvk_physical_device(dev->vk.physical);
-   ASSERTED int ret;
+   int ret;
 
    /* Reset the batch if it's already been issued */
    if (batch->issued) {
+      /* The job headers and tiler descriptors are rewritten in place, so the
+       * previous issue of this batch must be done with them. It might still
+       * be queued if the command buffer is submitted more than once
+       * (VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT, or several times in
+       * the same vkQueueSubmit). All submits are ordered on queue->sync,
+       * which is the only GPU queue on JM, so waiting for it is enough. */
+      ret = pan_kmod_sync_wait(dev->kmod.dev, &queue->sync, 1, INT64_MAX,
+                               DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+      if (ret)
+         return vk_queue_set_lost(&queue->vk, "syncobj wait failed: %m");
+
       util_dynarray_foreach(&batch->jobs, void *, job)
          memset((*job), 0, 4 * 4);
 
@@ -76,10 +153,16 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
          .in_sync_count = nr_in_fences,
          .out_sync = queue->sync,
          .jc = batch->vtc_jc.first_job,
+         .jm_ctx_handle = queue->jm_ctx,
       };
 
       ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
-      assert(!ret);
+      if (ret)
+         return vk_queue_set_lost(&queue->vk, "PANFROST_SUBMIT failed: %m");
+
+      VkResult result = panvk_queue_track_job(queue);
+      if (result != VK_SUCCESS)
+         return result;
 
       if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC)) {
          ret = pan_kmod_sync_wait(dev->kmod.dev, &submit.out_sync, 1,
@@ -112,6 +195,7 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
          .out_sync = queue->sync,
          .jc = batch->frag_jc.first_job,
          .requirements = PANFROST_JD_REQ_FS,
+         .jm_ctx_handle = queue->jm_ctx,
       };
 
       if (batch->vtc_jc.first_job) {
@@ -123,7 +207,13 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
       }
 
       ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
-      assert(!ret);
+      if (ret)
+         return vk_queue_set_lost(&queue->vk, "PANFROST_SUBMIT failed: %m");
+
+      VkResult result = panvk_queue_track_job(queue);
+      if (result != VK_SUCCESS)
+         return result;
+
       if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC)) {
          ret = pan_kmod_sync_wait(dev->kmod.dev, &submit.out_sync, 1,
                                   INT64_MAX, 0, NULL);
@@ -151,6 +241,7 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
       pandecode_next_frame(dev->debug.decode_ctx);
 
    batch->issued = true;
+   return VK_SUCCESS;
 }
 
 static void
@@ -306,8 +397,10 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
 
          panvk_add_wait_event_syncobjs(batch, in_fences, &nr_in_fences);
 
-         panvk_queue_submit_batch(queue, cmdbuf, batch, bos, nr_bos, in_fences,
-                                  nr_in_fences);
+         VkResult result = panvk_queue_submit_batch(
+            queue, cmdbuf, batch, bos, nr_bos, in_fences, nr_in_fences);
+         if (result != VK_SUCCESS)
+            return result;
 
          panvk_signal_event_syncobjs(queue, batch);
       }
@@ -331,15 +424,12 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
                                  uint32_t queue_idx,
                                  struct vk_queue **out_queue)
 {
-   ASSERTED const VkDeviceQueueGlobalPriorityCreateInfoKHR *priority_info =
+   const VkDeviceQueueGlobalPriorityCreateInfoKHR *priority_info =
       vk_find_struct_const(create_info->pNext,
                            DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR);
-   ASSERTED const VkQueueGlobalPriorityKHR priority =
+   const VkQueueGlobalPriorityKHR priority =
       priority_info ? priority_info->globalPriority
                     : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
-
-   /* XXX: Panfrost kernel module doesn't support priorities so far */
-   assert(priority == VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR);
 
    struct panvk_gpu_queue *queue = vk_zalloc(&device->vk.alloc, sizeof(*queue), 8,
                                          VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
@@ -358,9 +448,40 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
       goto err_finish_queue;
    }
 
+   /* The default context is medium priority, other priorities need a
+    * dedicated JM context. Only priorities the kernel allows are advertised. */
+   if (priority == VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR) {
+      result = panvk_error(device, VK_ERROR_NOT_PERMITTED_KHR);
+      goto err_destroy_sync;
+   }
+
+   if (priority != VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR) {
+      struct drm_panfrost_jm_ctx_create ctx_create = {
+         .priority = priority == VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR
+                        ? PANFROST_JM_CTX_PRIORITY_LOW
+                        : PANFROST_JM_CTX_PRIORITY_HIGH,
+      };
+
+      ret = pan_kmod_ioctl(device->drm_fd, DRM_IOCTL_PANFROST_JM_CTX_CREATE,
+                           &ctx_create);
+      if (ret) {
+         result = panvk_error(device, errno == EPERM || errno == EACCES
+                                         ? VK_ERROR_NOT_PERMITTED_KHR
+                                         : VK_ERROR_INITIALIZATION_FAILED);
+         goto err_destroy_sync;
+      }
+
+      queue->jm_ctx = ctx_create.handle;
+   }
+
+   queue->pending_jobs_fd = -1;
+   simple_mtx_init(&queue->pending_jobs_lock, mtx_plain);
    queue->vk.driver_submit = panvk_per_arch(gpu_queue_submit);
    *out_queue = &queue->vk;
    return VK_SUCCESS;
+
+err_destroy_sync:
+   pan_kmod_sync_destroy(device->kmod.dev, queue->sync);
 
 err_finish_queue:
    vk_queue_finish(&queue->vk);
@@ -376,6 +497,17 @@ void panvk_per_arch(destroy_gpu_queue)(struct vk_queue *vk_queue)
    struct panvk_device *dev = to_panvk_device(vk_queue->base.device);
 
    vk_queue_finish(&queue->vk);
+   if (queue->pending_jobs_fd >= 0)
+      close(queue->pending_jobs_fd);
+   simple_mtx_destroy(&queue->pending_jobs_lock);
+   if (queue->jm_ctx) {
+      struct drm_panfrost_jm_ctx_destroy ctx_destroy = {
+         .handle = queue->jm_ctx,
+      };
+
+      pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_JM_CTX_DESTROY,
+                     &ctx_destroy);
+   }
    pan_kmod_sync_destroy(dev->kmod.dev, queue->sync);
    vk_free(&dev->vk.alloc, queue);
 }
@@ -383,7 +515,10 @@ void panvk_per_arch(destroy_gpu_queue)(struct vk_queue *vk_queue)
 VkResult
 panvk_per_arch(gpu_queue_check_status)(struct vk_queue *vk_queue)
 {
-   return VK_SUCCESS;
+   struct panvk_gpu_queue *queue =
+      container_of(vk_queue, struct panvk_gpu_queue, vk);
+
+   return panvk_queue_poll_job_errors(queue);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -392,8 +527,16 @@ panvk_per_arch(QueueWaitIdle)(VkQueue _queue)
    VK_FROM_HANDLE(panvk_gpu_queue, queue, _queue);
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
 
-   /* we need to use vk_common_QueueWaitIdle if we ever go threaded */
-   assert(queue->vk.submit.mode != VK_QUEUE_SUBMIT_MODE_THREADED);
+   /* With threaded submission (e.g. wait-before-signal on emulated timeline
+    * semaphores), some submits may not have reached the kernel yet, so
+    * waiting on queue->sync isn't enough. */
+   if (queue->vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED) {
+      VkResult result = vk_common_QueueWaitIdle(_queue);
+      if (result != VK_SUCCESS)
+         return result;
+
+      return panvk_queue_poll_job_errors(queue);
+   }
 
    if (vk_device_is_lost(&dev->vk)) {
       /* Check printf buffer one more time before exiting */
@@ -401,10 +544,10 @@ panvk_per_arch(QueueWaitIdle)(VkQueue _queue)
       return VK_ERROR_DEVICE_LOST;
    }
 
-   ASSERTED int ret = pan_kmod_sync_wait(dev->kmod.dev, &queue->sync, 1,
-                                         INT64_MAX,
-                                         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
-   assert(!ret);
+   int ret = pan_kmod_sync_wait(dev->kmod.dev, &queue->sync, 1, INT64_MAX,
+                                DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+   if (ret)
+      return vk_queue_set_lost(&queue->vk, "syncobj wait failed: %m");
 
-   return VK_SUCCESS;
+   return panvk_queue_poll_job_errors(queue);
 }

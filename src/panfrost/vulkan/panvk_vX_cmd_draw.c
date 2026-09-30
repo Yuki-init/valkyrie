@@ -950,15 +950,44 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
        * oz = minDepth                    if negativeOneToOne is false
        * oz = (maxDepth + minDepth) / 2   if negativeOneToOne is true
        */
+#if PAN_ARCH >= 9
       set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.x,
                      (0.5f * viewport->width) + viewport->x);
       set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.y,
                      (0.5f * viewport->height) + viewport->y);
+#endif
       set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.z,
                      vp->depth_clip_negative_one_to_one ?
                         0.5f * (z_min + z_max) : z_min);
 
    }
+
+#if PAN_ARCH < 9
+   {
+      const struct vk_dynamic_graphics_state *dyns =
+         &cmdbuf->vk.dynamic_graphics_state;
+      const VkViewport *viewport = &dyns->vp.viewports[0];
+
+      /* Bifrost's rectangular line rasterization drops 1px lines lying exactly
+       * on a pixel boundary for some viewport sizes (both candidate columns
+       * are left out, e.g. a vertical line at x = 129.0 in a 258x258
+       * viewport), while it otherwise picks the left/top one. Move
+       * single-sampled non-Bresenham lines up-left by one subpixel (1/256 px),
+       * which is within the rounding allowed when snapping to the subpixel
+       * grid: lines never lie exactly on a boundary anymore, and the ones that
+       * did get the column/row the hardware would normally pick. */
+      const bool bias_lines =
+         u_reduced_prim(info->prim) == MESA_PRIM_LINES &&
+         dyns->rs.line.mode != VK_LINE_RASTERIZATION_MODE_BRESENHAM &&
+         dyns->ms.rasterization_samples <= 1;
+      const float bias = bias_lines ? -1.0f / 256.0f : 0.0f;
+
+      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.x,
+                     (0.5f * viewport->width) + viewport->x + bias);
+      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.y,
+                     (0.5f * viewport->height) + viewport->y + bias);
+   }
+#endif
 
    if (dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP))
       prepare_iam_sysvals(cmdbuf, dirty_sysvals);
