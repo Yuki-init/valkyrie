@@ -10,6 +10,9 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <fcntl.h>
+#include <xf86drm.h>
+
 #include "drm-uapi/panthor_drm.h"
 
 #include "vk_cmd_enqueue_entrypoints.h"
@@ -267,6 +270,28 @@ panvk_precomp_cleanup(struct panvk_device *device)
    panvk_per_arch(precomp_cache_cleanup)(device->precomp_cache);
 }
 
+static int
+open_device_drm_fd(const struct panvk_physical_device *phys_dev)
+{
+   int phys_fd = phys_dev->kmod.dev->fd;
+
+#if PAN_ARCH < 10
+   /* panfrost has a single GPU address space per DRM file, which a dup()ed fd
+    * shares. Re-open the render node so each VkDevice gets its own address
+    * space, instead of all devices of the physical device competing for the
+    * same 4GB of VA. */
+   char *path = drmGetRenderDeviceNameFromFd(phys_fd);
+   if (path) {
+      int fd = open(path, O_RDWR | O_CLOEXEC);
+      free(path);
+      if (fd >= 0)
+         return fd;
+   }
+#endif
+
+   return os_dupfd_cloexec(phys_fd);
+}
+
 /* Always reserve the lower 32MB. */
 #define PANVK_VA_RESERVE_BOTTOM 0x2000000ull
 
@@ -292,7 +317,6 @@ static VkResult
 check_global_priority(const struct panvk_physical_device *phys_dev,
                       const VkDeviceQueueCreateInfo *create_info)
 {
-   const unsigned arch = pan_arch(phys_dev->kmod.dev->props.gpu_id);
    const VkDeviceQueueGlobalPriorityCreateInfoKHR *priority_info =
       vk_find_struct_const(create_info->pNext,
                            DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR);
@@ -306,13 +330,6 @@ check_global_priority(const struct panvk_physical_device *phys_dev,
          global_priority_to_group_allow_priority_flag(priority);
       enum pan_kmod_group_allow_priority_flags allowed_prio_mask =
          phys_dev->kmod.dev->props.allowed_group_priorities_mask;
-
-      /* Non-medium priority context is not hooked-up in the JM backend, even
-       * though the panfrost kmod advertize it. Manually filter non-medium
-       * priority for now.
-       */
-      if (arch < 10)
-         allowed_prio_mask &= PAN_KMOD_GROUP_ALLOW_PRIORITY_MEDIUM;
 
       if (requested_prio & allowed_prio_mask)
          return VK_SUCCESS;
@@ -514,8 +531,8 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
       .priv = &device->vk.alloc,
    };
    device->kmod.dev = pan_kmod_dev_create(
-      os_dupfd_cloexec(physical_device->kmod.dev->fd),
-      physical_device->kmod.dev->flags, &device->kmod.allocator);
+      open_device_drm_fd(physical_device), physical_device->kmod.dev->flags,
+      &device->kmod.allocator);
 
    if (!device->kmod.dev) {
       result = panvk_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
