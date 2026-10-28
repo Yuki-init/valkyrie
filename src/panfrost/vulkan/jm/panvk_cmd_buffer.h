@@ -59,6 +59,8 @@ struct panvk_batch {
    } tiler;
    struct pan_tls_info tlsinfo;
    unsigned wls_total_size;
+   struct util_dynarray job_tmpl_blob;
+   struct util_dynarray job_tmpl_sizes;
    bool issued;
    bool needs_cycle_count;
 };

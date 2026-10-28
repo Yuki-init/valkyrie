@@ -97,6 +97,34 @@ panvk_queue_track_job(struct panvk_gpu_queue *queue)
    return result;
 }
 
+static unsigned
+panvk_job_desc_size(const uint32_t *w)
+{
+   switch ((w[4] >> 1) & 0x7f) {
+   case MALI_JOB_TYPE_WRITE_VALUE:
+      return pan_size(WRITE_VALUE_JOB);
+   case MALI_JOB_TYPE_CACHE_FLUSH:
+      return pan_size(CACHE_FLUSH_JOB);
+   case MALI_JOB_TYPE_COMPUTE:
+      return pan_size(COMPUTE_JOB);
+   case MALI_JOB_TYPE_TILER:
+      return pan_size(TILER_JOB);
+   case MALI_JOB_TYPE_FRAGMENT:
+      return pan_size(FRAGMENT_JOB);
+#if PAN_ARCH >= 9
+   case MALI_JOB_TYPE_MALLOC_VERTEX:
+      return pan_size(MALLOC_VERTEX_JOB);
+   case MALI_JOB_TYPE_FULLSCREEN:
+      return pan_size(FULLSCREEN_JOB);
+#else
+   case MALI_JOB_TYPE_INDEXED_VERTEX:
+      return pan_size(INDEXED_VERTEX_JOB);
+#endif
+   default:
+      return pan_size(JOB_HEADER);
+   }
+}
+
 static VkResult
 panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
                          struct panvk_cmd_buffer *cmdbuf,
@@ -108,6 +136,18 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
    struct panvk_physical_device *phys_dev =
       to_panvk_physical_device(dev->vk.physical);
    int ret;
+
+   // Hack
+   if (!batch->issued &&
+       !util_dynarray_num_elements(&batch->job_tmpl_sizes, uint32_t)) {
+      util_dynarray_foreach(&batch->jobs, void *, jobp) {
+         const uint32_t *w = *jobp;
+         uint32_t size = panvk_job_desc_size(w);
+         memcpy(util_dynarray_grow_bytes(&batch->job_tmpl_blob, 1, size), w,
+                size);
+         util_dynarray_append(&batch->job_tmpl_sizes, size);
+      }
+   }
 
    /* Reset the batch if it's already been issued */
    if (batch->issued) {
@@ -122,8 +162,14 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
       if (ret)
          return vk_queue_set_lost(&queue->vk, "syncobj wait failed: %m");
 
-      util_dynarray_foreach(&batch->jobs, void *, job)
-         memset((*job), 0, 4 * 4);
+      unsigned idx = 0;
+      uint64_t off = 0;
+
+      util_dynarray_foreach(&batch->job_tmpl_sizes, uint32_t, sz) {
+         void *job = *util_dynarray_element(&batch->jobs, void *, idx++);
+         memcpy(job, (const char *)batch->job_tmpl_blob.data + off, *sz);
+         off += *sz;
+      }
 
       /* Reset the tiler before re-issuing the batch */
       if (batch->tiler.ctx_descs.cpu) {

@@ -157,6 +157,21 @@ panfrost-g57-piglit:arm64:
     # the piglit job overall
     FDO_CI_CONCURRENT: 7
 
+panfrost-g57-vk:arm64:
+  extends:
+    - .lava-arm64-test-vk
+    - .panfrost-test
+    - .lava-mt8195-cherry-tomato-r2:arm64
+    - .panfrost-vk-panfrost-rules
+  variables:
+    DRIVER_NAME: panvk
+    MESA_VK_IGNORE_CONFORMANCE_WARNING: 1
+    PAN_I_WANT_A_BROKEN_VULKAN_DRIVER: 1
+    PANVK_DEBUG: "sync,cs,coherent_before_cached"
+    DEQP_SUITE: panfrost-g57-vk
+    HWCI_START_WESTON: 1
+    FDO_CI_CONCURRENT: 1
+
 panfrost-g610-gl:arm64:
   parallel: 2
   extends:

@@ -203,6 +203,12 @@ emit_blend_desc(const struct pan_blend_state *state, uint8_t rt_idx,
             cfg.internal.fixed_function.alpha_one_store =
                pan_blend_alpha_one_store(rt->equation);
          }
+#else
+#if PAN_ARCH == 9
+         nir_alu_type type = fs_info->bifrost.blend[loc].type;
+         cfg.internal.fixed_function.conversion.register_format =
+            pan_blend_type_from_nir(type);
+#endif
 #endif
       }
    }

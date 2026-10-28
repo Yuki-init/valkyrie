@@ -142,6 +142,7 @@ bool valhall_can_merge_workgroups(nir_shader *nir);
       .has_cs_global_id = true,                                                \
       .lower_cs_local_index_to_id = true,                                      \
       .lower_device_index_to_zero = true,                                      \
+      .instance_id_includes_base_index = (arch == 9),                          \
       .max_unroll_iterations = 32,                                             \
       .max_samples = 16,                                                       \
       .force_indirect_unrolling =                                              \

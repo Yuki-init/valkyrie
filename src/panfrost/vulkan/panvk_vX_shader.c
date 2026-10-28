@@ -1761,7 +1761,7 @@ panvk_compile_shader(struct panvk_device *dev,
          nir_shader *nir =
             clone_nir ? nir_shader_clone(NULL, info->nir) : info->nir;
 
-#if PAN_ARCH >= 10 && PAN_ARCH < 14
+#if PAN_ARCH >= 9 && PAN_ARCH < 14
          /* TODO: We need a new plan for GS + multiview */
          if (v == PANVK_VS_VARIANT_HW && variant_inputs.view_mask) {
             nir_lower_multiview_options options = {

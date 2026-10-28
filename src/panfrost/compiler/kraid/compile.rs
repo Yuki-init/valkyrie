@@ -74,6 +74,7 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
         has_cs_global_id: true,
         lower_cs_local_index_to_id: true,
         lower_device_index_to_zero: true,
+        instance_id_includes_base_index: arch == 9,
         max_unroll_iterations: 32,
         max_samples: 16,
         force_indirect_unrolling: (nir_var_shader_in

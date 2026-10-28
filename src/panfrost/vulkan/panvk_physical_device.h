@@ -32,6 +32,7 @@ struct panvk_physical_device {
 
    struct {
       struct pan_kmod_dev *dev;
+      char *path;
    } kmod;
 
    const struct pan_model *model;
