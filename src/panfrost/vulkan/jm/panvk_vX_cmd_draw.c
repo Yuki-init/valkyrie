@@ -1666,6 +1666,15 @@ panvk_draw_prepare_idvs_job(struct panvk_cmd_buffer *cmdbuf,
    if (!ptr.gpu)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
+   /* LOCAL: command-buffer descriptor memory is recycled from earlier
+    * command buffers and is not zeroed. Not every byte of the job is packed
+    * below (the VARYING shader environment when there is no secondary
+    * shader, and the padding between TILER and SCISSOR), so without this the
+    * job carries a stale shader/resource-table pointer from whatever was at
+    * this address before. Clear it, as the GL driver's v9 path ends up doing
+    * for the VARYING section. */
+   memset(ptr.cpu, 0, pan_size(MALLOC_VERTEX_JOB));
+
    util_dynarray_append(&batch->jobs, ptr.cpu);
    draw->jobs.idvs = ptr;
 
