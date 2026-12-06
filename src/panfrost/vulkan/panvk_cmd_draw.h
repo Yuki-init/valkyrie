@@ -58,6 +58,9 @@ struct panvk_rendering_state {
    uint32_t layer_count;
    uint32_t view_mask;
    enum u_tristate first_provoking_vertex;
+   /* LOCAL (v9 JM): first_provoking_vertex was set by a vk_meta draw, not by
+    * the application, and may still change (see set_provoking_vertex_mode). */
+   bool provoking_vertex_provisional;
 
    enum vk_rp_attachment_flags bound_attachments;
    struct {

@@ -150,6 +150,11 @@ VkResult
    panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
                                              uint32_t layer_idx);
 
+#if PAN_ARCH == 9
+void panvk_per_arch(cmd_update_tiler_provoking_vertex)(
+   struct panvk_cmd_buffer *cmdbuf);
+#endif
+
 void panvk_per_arch(cmd_bind_shaders)(struct vk_command_buffer *vk_cmd,
                                       uint32_t stage_count,
                                       const mesa_shader_stage *stages,

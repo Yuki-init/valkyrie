@@ -252,13 +252,65 @@ panvk_per_arch(cmd_alloc_tls_desc)(struct panvk_cmd_buffer *cmdbuf, bool gfx)
    return VK_SUCCESS;
 }
 
+/* Packs the tiler context template of the current batch from the current
+ * rendering state and copies it to every layer's descriptor (CPU writes,
+ * before submission). */
+static void
+emit_tiler_ctx_descs(struct panvk_cmd_buffer *cmdbuf)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(cmdbuf->vk.base.device->physical);
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   const struct pan_fb_layout *fb = &cmdbuf->state.gfx.render.fb.layout;
+   uint32_t layer_count = cmdbuf->state.gfx.render.layer_count;
+
+   pan_pack(&batch->tiler.ctx_templ, TILER_CONTEXT, cfg) {
+      cfg.hierarchy_mask = panvk_select_tiler_hierarchy_mask(
+         phys_dev, &cmdbuf->state.gfx, pan_kmod_bo_size(dev->tiler_heap->bo));
+      cfg.fb_width = fb->width_px;
+      cfg.fb_height = fb->height_px;
+      cfg.heap = batch->tiler.heap_desc.gpu;
+      cfg.sample_pattern = pan_sample_pattern(fb->sample_count);
+#if PAN_ARCH == 9
+      cfg.first_provoking_vertex =
+         cmdbuf->state.gfx.render.first_provoking_vertex != U_TRISTATE_NO;
+#endif
+   }
+
+   struct mali_tiler_context_packed *ctxs = batch->tiler.ctx_descs.cpu;
+
+   assert(layer_count > 0);
+   for (uint32_t i = 0; i < layer_count; i++) {
+      STATIC_ASSERT(
+         !(pan_size(TILER_CONTEXT) & (pan_alignment(TILER_CONTEXT) - 1)));
+
+      memcpy(&ctxs[i], &batch->tiler.ctx_templ, sizeof(*ctxs));
+   }
+}
+
+#if PAN_ARCH == 9
+/* LOCAL: v9 keeps the provoking vertex mode in the tiler context and the FBD,
+ * so a render pass has one mode. When the mode was only chosen provisionally
+ * (a vk_meta draw such as vkCmdClearAttachments came first) and the first
+ * application draw wants the other mode, re-emit the current batch's tiler
+ * context; the FBDs pick the mode up when the batch is closed. */
+void
+panvk_per_arch(cmd_update_tiler_provoking_vertex)(
+   struct panvk_cmd_buffer *cmdbuf)
+{
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+
+   if (batch && batch->tiler.ctx_descs.cpu)
+      emit_tiler_ctx_descs(cmdbuf);
+}
+#endif
+
 VkResult
 panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
                                           uint32_t layer_idx)
 {
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
-   struct panvk_physical_device *phys_dev =
-      to_panvk_physical_device(cmdbuf->vk.base.device->physical);
    struct panvk_batch *batch = cmdbuf->cur_batch;
    uint64_t tiler_desc;
 
@@ -268,7 +320,6 @@ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
       goto out_set_layer_ctx;
    }
 
-   const struct pan_fb_layout *fb = &cmdbuf->state.gfx.render.fb.layout;
    uint32_t layer_count = cmdbuf->state.gfx.render.layer_count;
    batch->tiler.heap_desc = panvk_cmd_alloc_desc(cmdbuf, TILER_HEAP);
    batch->tiler.ctx_descs =
@@ -286,31 +337,10 @@ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
       cfg.top = cfg.base + cfg.size;
    }
 
-   pan_pack(&batch->tiler.ctx_templ, TILER_CONTEXT, cfg) {
-      cfg.hierarchy_mask = panvk_select_tiler_hierarchy_mask(
-         phys_dev, &cmdbuf->state.gfx, pan_kmod_bo_size(dev->tiler_heap->bo));
-      cfg.fb_width = fb->width_px;
-      cfg.fb_height = fb->height_px;
-      cfg.heap = batch->tiler.heap_desc.gpu;
-      cfg.sample_pattern = pan_sample_pattern(fb->sample_count);
-#if PAN_ARCH == 9
-      cfg.first_provoking_vertex =
-         cmdbuf->state.gfx.render.first_provoking_vertex != U_TRISTATE_NO;
-#endif
-   }
+   emit_tiler_ctx_descs(cmdbuf);
 
    memcpy(batch->tiler.heap_desc.cpu, &batch->tiler.heap_templ,
           sizeof(batch->tiler.heap_templ));
-
-   struct mali_tiler_context_packed *ctxs = batch->tiler.ctx_descs.cpu;
-
-   assert(layer_count > 0);
-   for (uint32_t i = 0; i < layer_count; i++) {
-      STATIC_ASSERT(
-         !(pan_size(TILER_CONTEXT) & (pan_alignment(TILER_CONTEXT) - 1)));
-
-      memcpy(&ctxs[i], &batch->tiler.ctx_templ, sizeof(*ctxs));
-   }
 
 out_set_layer_ctx:
    if (PAN_ARCH >= 9)

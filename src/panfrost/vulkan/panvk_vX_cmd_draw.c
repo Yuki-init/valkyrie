@@ -606,6 +606,7 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
    BITSET_SET(cmdbuf->state.gfx.dirty, PANVK_CMD_GRAPHICS_DIRTY_RENDER_STATE);
 
    render->first_provoking_vertex = U_TRISTATE_UNSET;
+   render->provoking_vertex_provisional = false;
 #if PAN_ARCH >= 10
    render->maybe_set_tds_provoking_vertex = NULL;
    render->maybe_set_fbds_provoking_vertex = NULL;
