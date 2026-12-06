@@ -1601,7 +1601,7 @@ panvk_compile_shader(struct panvk_device *dev,
                          info->set_layouts, info->robustness,
                          state, &shader->desc_info, false);
 
-#if PAN_ARCH >= 10 && PAN_ARCH < 14
+#if PAN_ARCH >= 9 && PAN_ARCH < 14
          if (inputs.view_mask) {
             nir_lower_multiview_options options = {
                .view_mask = inputs.view_mask,

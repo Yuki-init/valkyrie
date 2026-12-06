@@ -27,6 +27,9 @@ GENX(pan_buffer_texture_emit)(const struct pan_buffer_view *bview,
    struct MALI_INTERNAL_CONVERSION conv = {
       .memory_format = GENX(pan_format_from_pipe_format)(bview->format)->hw,
       .raw = false,
+#if PAN_ARCH == 9
+      .register_format = 3,
+#endif
    };
 
    uint64_t buffer_size = bview->width_el * stride;

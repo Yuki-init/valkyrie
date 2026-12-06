@@ -66,6 +66,7 @@
 
 PER_ARCH_FUNCS(6);
 PER_ARCH_FUNCS(7);
+PER_ARCH_FUNCS(9);
 PER_ARCH_FUNCS(10);
 PER_ARCH_FUNCS(11);
 PER_ARCH_FUNCS(12);
@@ -101,6 +102,13 @@ create_kmod_dev(struct panvk_physical_device *device,
 
    if (PANVK_DEBUG(STARTUP))
       mesa_logi("Found compatible device '%s'.", path);
+
+   device->kmod.path = strdup(path);
+   if (!device->kmod.path) {
+      pan_kmod_dev_destroy(device->kmod.dev);
+      return panvk_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
+                          "cannot create device");
+   }
 
    return VK_SUCCESS;
 }
@@ -416,6 +424,7 @@ panvk_physical_device_finish(struct panvk_physical_device *device)
 
    free_disk_cache(device);
 
+   free(device->kmod.path);
    pan_kmod_dev_destroy(device->kmod.dev);
 
    release_memory_budget(device->memory.budget);
@@ -453,6 +462,7 @@ panvk_physical_device_init(struct panvk_physical_device *device,
 
    switch (arch) {
    case 6:
+   case 9:
    case 11:
    case 14:
       if (!os_get_option("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
@@ -552,6 +562,7 @@ fail:
    if (device->vk.instance)
       vk_physical_device_finish(&device->vk);
 
+   free(device->kmod.path);
    pan_kmod_dev_destroy(device->kmod.dev);
 
    return result;

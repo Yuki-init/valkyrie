@@ -71,6 +71,80 @@ panlib_update_prims_generated_query_indirect(
    }
 }
 
+#elif PAN_ARCH == 9
+
+static void
+panlib_patch_malloc_vertex_job(global uint8_t *idvs_job,
+                               uint32_t index_count,
+                               int32_t base_vertex_offset,
+                               uint32_t instance_offset,
+                               uint32_t instance_count, uint64_t indices)
+{
+   global struct mali_primitive_packed *primitive =
+      (global struct mali_primitive_packed *)(idvs_job +
+                                              pan_section_offset(
+                                                 MALLOC_VERTEX_JOB, PRIMITIVE));
+   pan_unpack(primitive, PRIMITIVE, unpacked_primitive);
+   pan_pack(primitive, PRIMITIVE, cfg) {
+      memcpy(&cfg, &unpacked_primitive, sizeof(cfg));
+      cfg.index_count = index_count;
+      cfg.base_vertex_offset = base_vertex_offset;
+      cfg.instance_offset = instance_offset;
+   }
+
+   global struct mali_count_packed *count =
+      (global struct mali_count_packed *)(idvs_job +
+                                          pan_section_offset(
+                                             MALLOC_VERTEX_JOB,
+                                             INSTANCE_COUNT));
+   pan_unpack(count, COUNT, unpacked_count);
+   pan_pack(count, COUNT, cfg) {
+      cfg.count = instance_count;
+   }
+
+   if (indices) {
+      global struct mali_indices_packed *indices_desc =
+         (global struct mali_indices_packed *)(idvs_job +
+                                               pan_section_offset(
+                                                  MALLOC_VERTEX_JOB, INDICES));
+      pan_unpack(indices_desc, INDICES, unpacked_indices);
+      pan_pack(indices_desc, INDICES, cfg) {
+         cfg.address = indices;
+      }
+   }
+}
+
+KERNEL(1)
+panlib_draw_indirect_helper(
+   global VkDrawIndirectCommand *cmd, global uint8_t *idvs_job,
+   global uint32_t *first_vertex_sysval,
+   global uint32_t *first_instance_sysval)
+{
+   panlib_patch_malloc_vertex_job(idvs_job, cmd->vertexCount, cmd->firstVertex,
+                                  cmd->firstInstance, cmd->instanceCount, 0);
+
+   *first_vertex_sysval = cmd->firstVertex;
+   *first_instance_sysval = cmd->firstInstance;
+}
+
+KERNEL(1)
+panlib_draw_indexed_indirect_helper(
+   global VkDrawIndexedIndirectCommand *cmd, global uint8_t *idvs_job,
+   uint64_t index_buffer_ptr,
+   global uint32_t *first_vertex_sysval,
+   global uint32_t *first_instance_sysval, uint32_t index_size)
+{
+   const uint64_t indices =
+      index_buffer_ptr + (uint64_t)cmd->firstIndex * index_size;
+
+   panlib_patch_malloc_vertex_job(idvs_job, cmd->indexCount, cmd->vertexOffset,
+                                  cmd->firstInstance, cmd->instanceCount,
+                                  indices);
+
+   *first_vertex_sysval = cmd->vertexOffset;
+   *first_instance_sysval = cmd->firstInstance;
+}
+
 #elif PAN_ARCH < 9
 
 struct panlib_draw_info {

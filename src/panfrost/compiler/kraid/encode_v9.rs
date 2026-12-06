@@ -426,8 +426,8 @@ fn encode_flow(mut flow: FlowCtrl, arch: u8) -> FlowControlM {
         return FlowControlM::Wait;
     }
 
-    if arch >= 10 && flow.take_wait_bit(FlowWaitBit::Resource) {
-        if flow == FlowCtrl::NONE {
+    if flow.take_wait_bit(FlowWaitBit::Resource) {
+        if arch >= 10 && flow == FlowCtrl::NONE {
             return FlowControlM::WaitResource;
         } else {
             return FlowControlM::Wait;

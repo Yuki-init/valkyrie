@@ -312,6 +312,7 @@
     GPU_VERSION: panfrost-g57
     KERNEL_IMAGE_TYPE: ""
     RUNNER_TAG: mesa-ci-x86-64-lava-mt8195-cherry-tomato-r2
+    VK_DRIVER: panfrost
 
 .lava-rk3288-veyron-jaq:arm32:
   variables:

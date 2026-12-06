@@ -44,6 +44,8 @@
 #include "pan_samples.h"
 #include "poly/geometry.h"
 
+#include <fcntl.h>
+
 static void *
 panvk_kmod_zalloc(const struct pan_kmod_allocator *allocator, size_t size,
                   bool transient)
