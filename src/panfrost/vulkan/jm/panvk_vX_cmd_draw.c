@@ -1578,6 +1578,21 @@ set_provoking_vertex_mode(struct panvk_cmd_buffer *cmdbuf,
    struct panvk_cmd_graphics_state *state = &cmdbuf->state.gfx;
 
    if (first_provoking_vertex != U_TRISTATE_UNSET) {
+#if PAN_ARCH == 9
+      /* LOCAL: only vk_meta draws so far (e.g. vkCmdClearAttachments right
+       * after vkCmdBeginRenderPass, as ARMSX2 does), which committed to FIRST
+       * provisionally. The mode of a meta draw does not matter, so take the
+       * application's mode: re-emit the current batch's tiler context (CPU
+       * memory, not submitted yet); FBDs are emitted at batch close. Batches
+       * already closed in this pass hold only meta draws. */
+      if (state->render.provoking_vertex_provisional) {
+         state->render.provoking_vertex_provisional = false;
+         if (state->render.first_provoking_vertex != first_provoking_vertex) {
+            state->render.first_provoking_vertex = first_provoking_vertex;
+            panvk_per_arch(cmd_update_tiler_provoking_vertex)(cmdbuf);
+         }
+      }
+#endif
       /* If this is not the first draw, first_provoking_vertex should match
        * the one from the previous draws. Unfortunately, we can't check it
        * when the render pass is inherited. */
@@ -1592,8 +1607,12 @@ set_provoking_vertex_mode(struct panvk_cmd_buffer *cmdbuf,
     * because it's the vulkan default, and so likely to be right more often.
     *
     * TODO: handle this case better */
-   if (state->render.first_provoking_vertex == U_TRISTATE_UNSET)
+   if (state->render.first_provoking_vertex == U_TRISTATE_UNSET) {
       state->render.first_provoking_vertex = U_TRISTATE_YES;
+#if PAN_ARCH == 9
+      state->render.provoking_vertex_provisional = true;
+#endif
+   }
 }
 
 #if PAN_ARCH != 9
