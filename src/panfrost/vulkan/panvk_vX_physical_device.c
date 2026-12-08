@@ -1430,7 +1430,7 @@ panvk_per_arch(get_physical_device_properties)(
                instance->drirc.debug.force_vk_devicename);
    else
       snprintf(properties->deviceName, sizeof(properties->deviceName),
-               "Valkyrie (%s)", device->name);
+               "%s (Valkyrie)", device->name);
 
    memcpy(properties->pipelineCacheUUID, device->cache_uuid, VK_UUID_SIZE);
    memcpy(properties->shaderBinaryUUID, device->cache_uuid, VK_UUID_SIZE);
