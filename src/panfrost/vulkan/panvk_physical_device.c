@@ -460,6 +460,17 @@ panvk_physical_device_init(struct panvk_physical_device *device,
       goto fail;
    }
 
+   /* Valkyrie drives only v9. Mesa's own PanVK (libvulkan_panfrost.so) can
+    * be installed next to it, so leave every other GPU to that driver
+    * rather than showing the same GPU twice.
+    */
+   if (arch != 9) {
+      result = panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
+                            "%s is v%u: Valkyrie drives only v9 GPUs, "
+                            "use Mesa's PanVK", device->model->name, arch);
+      goto fail;
+   }
+
    switch (arch) {
    case 6:
    case 11:
