@@ -1037,9 +1037,9 @@ panvk_per_arch(get_physical_device_properties)(
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT,
       .maxSampleMaskWords = 1,
       .timestampComputeAndGraphics =
-         (PAN_ARCH == 7 || PAN_ARCH >= 10) &&
+         (PAN_ARCH == 7 || PAN_ARCH >= 9) &&
          device->kmod.dev->props.gpu_can_query_timestamp,
-      .timestampPeriod = PAN_ARCH == 7 || PAN_ARCH >= 10
+      .timestampPeriod = PAN_ARCH == 7 || PAN_ARCH >= 9
                             ? panvk_get_gpu_system_timestamp_period(device)
                             : 0,
       .maxClipDistances = 0,
