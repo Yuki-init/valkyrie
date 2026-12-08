@@ -13,7 +13,7 @@ files. OpenGL and OpenGL ES stay with the distribution's Mesa (panfrost).
 | Library | `libvulkan_panfrost.so` | `libvulkan_valkyrie.so` |
 | ICD manifest | `panfrost_icd.<arch>.json` | `valkyrie_icd.<arch>.json` |
 | `driverName` | `panvk` | `Valkyrie` |
-| `deviceName` | `Mali-G77 MC9` | `Valkyrie (Mali-G77 MC9)` |
+| `deviceName` | `Mali-G77 MC9` | `Mali-G77 MC9 (Valkyrie)` |
 | `driverID` | `VK_DRIVER_ID_MESA_PANVK` | `VK_DRIVER_ID_MESA_PANVK` |
 | GPUs | v6, v7, v10 and later | v9 only |
 
