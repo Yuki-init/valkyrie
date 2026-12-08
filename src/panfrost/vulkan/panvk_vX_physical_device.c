@@ -1425,9 +1425,12 @@ panvk_per_arch(get_physical_device_properties)(
 
    };
 
-   snprintf(properties->deviceName, sizeof(properties->deviceName), "%s",
-            (strlen(instance->drirc.debug.force_vk_devicename) > 0) ?
-            instance->drirc.debug.force_vk_devicename : device->name);
+   if (strlen(instance->drirc.debug.force_vk_devicename) > 0)
+      snprintf(properties->deviceName, sizeof(properties->deviceName), "%s",
+               instance->drirc.debug.force_vk_devicename);
+   else
+      snprintf(properties->deviceName, sizeof(properties->deviceName),
+               "Valkyrie (%s)", device->name);
 
    memcpy(properties->pipelineCacheUUID, device->cache_uuid, VK_UUID_SIZE);
    memcpy(properties->shaderBinaryUUID, device->cache_uuid, VK_UUID_SIZE);
@@ -1446,9 +1449,9 @@ panvk_per_arch(get_physical_device_properties)(
    STATIC_ASSERT(sizeof(instance->driver_build_sha) >= VK_UUID_SIZE);
    memcpy(properties->driverUUID, instance->driver_build_sha, VK_UUID_SIZE);
 
-   snprintf(properties->driverName, VK_MAX_DRIVER_NAME_SIZE, "panvk");
+   snprintf(properties->driverName, VK_MAX_DRIVER_NAME_SIZE, "Valkyrie");
    snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
-            "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
+            "Valkyrie " VALKYRIE_VERSION ", Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
 
    if (instance->drirc.misc.enable_gs_xfb) {
       properties->maxGeometryShaderInvocations = 32;

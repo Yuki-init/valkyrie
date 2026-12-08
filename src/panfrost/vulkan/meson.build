@@ -68,8 +68,12 @@ libpanvk_files = files(
 )
 libpanvk_files += [sha1_h]
 
+# Valkyrie: this tree builds PanVK as its own driver, which installs next to
+# a distribution's Mesa without replacing its libvulkan_panfrost.so.
+valkyrie_version = '0.1.0'
+
 panvk_deps = []
-panvk_flags = []
+panvk_flags = ['-DVALKYRIE_VERSION="@0@"'.format(valkyrie_version)]
 panvk_per_arch_libs = []
 
 bifrost_archs = [6, 7]
@@ -206,7 +210,7 @@ if with_platform_android
 endif
 
 libvulkan_panfrost = shared_library(
-  'vulkan_panfrost',
+  'vulkan_valkyrie',
   [libpanvk_files, panvk_entrypoints, panvk_tracepoints, panvk_drirc],
   include_directories : [
     inc_include,
@@ -256,12 +260,12 @@ if with_symbols_check
   )
 endif
 
-icd_file_name = libname_prefix + 'vulkan_panfrost.' + libname_suffix
+icd_file_name = libname_prefix + 'vulkan_valkyrie.' + libname_suffix
 
 panfrost_icd = custom_target(
-  'panfrost_icd',
+  'valkyrie_icd',
   input : [vk_icd_gen, vk_api_xml],
-  output : 'panfrost_icd.' + vulkan_manifest_suffix,
+  output : 'valkyrie_icd.' + vulkan_manifest_suffix,
   command : [
     prog_python, '@INPUT0@',
     '--api-version', '1.4', '--xml', '@INPUT1@',
@@ -276,9 +280,9 @@ panfrost_icd = custom_target(
   install : true,
 )
 
-_dev_icdname = 'panfrost_devenv_icd.@0@.json'.format(host_machine.cpu())
+_dev_icdname = 'valkyrie_devenv_icd.@0@.json'.format(host_machine.cpu())
 _dev_icd = custom_target(
-  'panfrost_devenv_icd',
+  'valkyrie_devenv_icd',
   input : [vk_icd_gen, vk_api_xml],
   output : _dev_icdname,
   command : [
