@@ -71,6 +71,10 @@ struct panvk_batch {
 
    /* Tiler heap used by this batch (device->tiler_heap or its alternate). */
    struct panvk_priv_bo *tiler_heap;
+
+   /* LOCAL (Valkyrie V5): estimated tiler heap bytes the direct draws of
+    * this batch need on v9, see jm_heap_bytes_per_vertex(). */
+   uint64_t jm_heap_est;
 };
 
 enum panvk_cmd_event_op_type {

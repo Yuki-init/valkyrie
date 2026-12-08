@@ -1866,6 +1866,145 @@ panvk_cmd_prepare_draw_link_shaders(struct panvk_cmd_buffer *cmd)
    return VK_SUCCESS;
 }
 
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie V5): keep each batch inside its tiler heap on v9 JM.
+ *
+ * On Valhall the tiler heap holds the polygon lists and every vertex packet
+ * the MALLOC_VERTEX jobs allocate (position + varyings), so a batch needs
+ * heap space roughly linear in the vertices it shades. The heap is a fixed
+ * 128 MiB grow-on-fault BO; panfrost has no JM tiler-OOM recovery
+ * (incremental rendering), so a batch past the end makes the vertex/tiler
+ * job fault with status=OOM and the render pass is lost (or silently
+ * incomplete). Measured on the G77 (fdinfo resident, one heap): one draw
+ * of 512K points took ~150 MiB of heap (non-indexed) and ~400 MiB
+ * (indexed), i.e. up to ~780 bytes per vertex; GT4 batches stay under
+ * 4 MiB.
+ *
+ * So direct draws are charged a conservative estimate. A draw that does not
+ * fit in what is left of the batch's budget closes the batch first (the
+ * same in-pass split prepare_draw() does at the job-index limit), and a
+ * single draw larger than the whole budget is cut into instance or vertex
+ * ranges where that does not change the result (never with a per-instance
+ * attribute divisor other than 1). Indirect draws cannot be
+ * estimated and are not charged. */
+#define PANVK_JM_HEAP_BYTES_PER_VERTEX 1024
+
+static uint64_t
+jm_heap_budget(const struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+
+   return pan_kmod_bo_size(dev->tiler_heap->bo) / 4 * 3;
+}
+
+static uint32_t
+jm_heap_layers(const struct panvk_cmd_buffer *cmdbuf)
+{
+   uint32_t view_mask = cmdbuf->state.gfx.render.view_mask;
+
+   return MAX2(view_mask ? util_bitcount(view_mask)
+                         : cmdbuf->state.gfx.render.layer_count,
+               1);
+}
+
+static uint64_t
+jm_heap_bytes_per_vertex(const struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct panvk_shader_variant *vs = get_hw_vs(cmdbuf);
+   uint32_t varyings = vs ? vs->info.varyings.formats.generic_size_B : 0;
+
+   return (uint64_t)(PANVK_JM_HEAP_BYTES_PER_VERTEX + 16 + varyings) *
+          jm_heap_layers(cmdbuf);
+}
+
+/* Vertex invocations (vertices x instances) one batch can take. */
+static uint64_t
+jm_heap_max_vertices(const struct panvk_cmd_buffer *cmdbuf)
+{
+   return jm_heap_budget(cmdbuf) / jm_heap_bytes_per_vertex(cmdbuf);
+}
+
+/* Whether a draw can be cut into instance ranges: a per-instance attribute
+ * with a divisor other than 1 reads element firstInstance +
+ * (instance - firstInstance) / divisor, which a new firstInstance changes. */
+static bool
+jm_draw_instance_split_ok(const struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct vk_vertex_input_state *vi =
+      cmdbuf->vk.dynamic_graphics_state.vi;
+
+   u_foreach_bit(b, vi->bindings_valid) {
+      if (vi->bindings[b].input_rate == VK_VERTEX_INPUT_RATE_INSTANCE &&
+          vi->bindings[b].divisor != 1)
+         return false;
+   }
+   return true;
+}
+
+/* Whether a direct draw of count vertices/indices can be cut into vertex
+ * ranges of *step (plus *overlap shared vertices) without changing what is
+ * drawn: list and strip topologies only, no primitive restart, no geometry
+ * shader, and no fragment shader reading gl_PrimitiveID (it would restart at
+ * zero in each range). */
+static bool
+jm_draw_vertex_split(const struct panvk_cmd_buffer *cmdbuf, bool indexed,
+                     uint64_t max_vertices, uint32_t *step,
+                     uint32_t *overlap)
+{
+   const struct vk_input_assembly_state *ia =
+      &cmdbuf->vk.dynamic_graphics_state.ia;
+   uint32_t prim_size = 1;
+
+   *overlap = 0;
+   switch (ia->primitive_topology) {
+   case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
+      break;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+      prim_size = 2;
+      break;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
+      prim_size = 3;
+      break;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
+      prim_size = 4;
+      break;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY:
+      prim_size = 6;
+      break;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+      *overlap = 1;
+      break;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
+      /* Even range starts keep the winding of every triangle. */
+      prim_size = 2;
+      *overlap = 2;
+      break;
+   default:
+      return false;
+   }
+
+   if (indexed && ia->primitive_restart_enable)
+      return false;
+
+   if (cmdbuf->state.gfx.gs.shader)
+      return false;
+
+   const struct panvk_shader_variant *fs =
+      cmdbuf->state.gfx.fs.shader
+         ? panvk_shader_only_variant(cmdbuf->state.gfx.fs.shader)
+         : NULL;
+   if (fs && fs->info.fs.reads_primitive_id)
+      return false;
+
+   if (max_vertices <= *overlap + prim_size)
+      return false;
+
+   uint64_t s = MIN2(max_vertices, 1u << 30) - *overlap;
+   *step = s - s % prim_size;
+   return *step > 0;
+}
+#endif
+
 static VkResult
 prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 {
@@ -1890,6 +2029,24 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       panvk_per_arch(cmd_close_batch)(cmdbuf);
       batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
    }
+
+#if PAN_ARCH == 9
+   /* Direct draws only (is_indirect_draw() also covers direct indexed
+    * draws, whose vertex.count is the index count). */
+   if (!draw->info.indirect.buffer_dev_addr &&
+       !rs->rasterizer_discard_enable) {
+      uint64_t est = (uint64_t)draw->info.vertex.count *
+                     draw->info.instance.count *
+                     jm_heap_bytes_per_vertex(cmdbuf);
+
+      if (batch->jm_heap_est &&
+          batch->jm_heap_est + est > jm_heap_budget(cmdbuf)) {
+         panvk_per_arch(cmd_close_batch)(cmdbuf);
+         batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
+      }
+      batch->jm_heap_est += est;
+   }
+#endif
 
    if (fs_user_dirty(cmdbuf)) {
       result = panvk_cmd_prepare_draw_link_shaders(cmdbuf);
@@ -2651,6 +2808,38 @@ panvk_per_arch(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount,
     * firstInstnace. */
    assert(firstInstance < INT32_MAX);
 
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie V5): cut draws larger than a tiler heap, see
+    * jm_heap_budget(). */
+   uint64_t max_vertices = jm_heap_max_vertices(cmdbuf);
+   uint32_t step, overlap;
+   if ((uint64_t)vertexCount * instanceCount > max_vertices) {
+      bool inst_ok = jm_draw_instance_split_ok(cmdbuf);
+      if (inst_ok && vertexCount <= max_vertices) {
+         uint32_t inst_step = max_vertices / vertexCount;
+         for (uint32_t i = 0; i < instanceCount; i += inst_step)
+            panvk_per_arch(CmdDraw)(commandBuffer, vertexCount,
+                                    MIN2(inst_step, instanceCount - i),
+                                    firstVertex, firstInstance + i);
+         return;
+      }
+      /* With divisor attributes the draw is not cut at all: vertex ranges
+       * made the point-list attrib_divisor cases of draw.renderpass.instanced
+       * fail (tested with a forced 64 KiB budget). */
+      uint32_t per = 1;
+      if (inst_ok && jm_draw_vertex_split(cmdbuf, false, max_vertices, &step,
+                                          &overlap)) {
+         for (uint32_t i = 0; i < instanceCount; i += per) {
+            for (uint32_t v = 0; v + overlap < vertexCount; v += step)
+               panvk_per_arch(CmdDraw)(
+                  commandBuffer, MIN2(step + overlap, vertexCount - v), per,
+                  firstVertex + v, firstInstance + i);
+         }
+         return;
+      }
+   }
+#endif
+
    struct panvk_draw_data draw = {
       .info = {
          .vertex.base = firstVertex,
@@ -2769,6 +2958,34 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
    assert(firstInstance < INT32_MAX);
 
 #if PAN_ARCH == 9
+   /* LOCAL (Valkyrie V5): cut draws larger than a tiler heap, see
+    * jm_heap_budget(). */
+   uint64_t max_vertices = jm_heap_max_vertices(cmdbuf);
+   uint32_t step, overlap;
+   if ((uint64_t)indexCount * instanceCount > max_vertices) {
+      bool inst_ok = jm_draw_instance_split_ok(cmdbuf);
+      if (inst_ok && indexCount <= max_vertices) {
+         uint32_t inst_step = max_vertices / indexCount;
+         for (uint32_t i = 0; i < instanceCount; i += inst_step)
+            panvk_per_arch(CmdDrawIndexed)(
+               commandBuffer, indexCount, MIN2(inst_step, instanceCount - i),
+               firstIndex, vertexOffset, firstInstance + i);
+         return;
+      }
+      /* Not with divisor attributes, see CmdDraw. */
+      uint32_t per = 1;
+      if (inst_ok && jm_draw_vertex_split(cmdbuf, true, max_vertices, &step,
+                                          &overlap)) {
+         for (uint32_t i = 0; i < instanceCount; i += per) {
+            for (uint32_t v = 0; v + overlap < indexCount; v += step)
+               panvk_per_arch(CmdDrawIndexed)(
+                  commandBuffer, MIN2(step + overlap, indexCount - v), per,
+                  firstIndex + v, vertexOffset, firstInstance + i);
+         }
+         return;
+      }
+   }
+
    /* TODO: route through panvk_cmd_draw_indirect once the v9 draw-helper
     * kernels exist.
     */
