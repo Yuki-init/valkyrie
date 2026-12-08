@@ -60,6 +60,7 @@ struct panvk_batch {
    struct pan_tls_info tlsinfo;
    unsigned wls_total_size;
    bool issued;
+   bool needs_cycle_count;
 };
 
 enum panvk_cmd_event_op_type {
