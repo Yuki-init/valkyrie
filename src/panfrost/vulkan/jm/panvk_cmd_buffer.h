@@ -155,6 +155,40 @@ void panvk_per_arch(cmd_update_tiler_provoking_vertex)(
    struct panvk_cmd_buffer *cmdbuf);
 #endif
 
+/* Writes the tiler context of one layer of a batch from the batch template.
+ *
+ * A JM batch has one tiler context per layer and issues every draw once per
+ * layer, each copy binning into that layer's context; the FBD of layer N
+ * points at context N. On Valhall the tiler bins a primitive into the
+ * primitive list gl_Layer + layer_offset of the context and drops it when
+ * that is outside [0, layer_count), and the FBD picks the list to read with
+ * internal_layer_index. Context N therefore covers the single layer N
+ * (layer_offset = -N), so the copy of a draw for layer N keeps only its
+ * gl_Layer == N primitives, and the FBD reads list 0
+ * (pan_tiler_context.valhall.layer_offset = N, see
+ * cmd_prepare_tiler_context()). With offset 0 in every context, layer N > 0
+ * read list N of a one-list context: garbage pointers, GPU page faults and
+ * job timeouts on every layered render (3D and array blits, mipmap
+ * generation, layered clears). */
+static inline void
+panvk_per_arch(cmd_init_layer_tiler_ctx)(
+   struct mali_tiler_context_packed *dst,
+   const struct mali_tiler_context_packed *templ, uint32_t layer)
+{
+   *dst = *templ;
+#if PAN_ARCH >= 9
+   struct mali_tiler_context_packed layer_desc;
+
+   pan_pack(&layer_desc, TILER_CONTEXT, cfg) {
+      cfg.layer_count = 1;
+      cfg.layer_offset = -(int32_t)layer;
+   }
+
+   /* Layer count and layer offset are the only fields of word 4. */
+   dst->opaque[4] = layer_desc.opaque[4];
+#endif
+}
+
 void panvk_per_arch(cmd_bind_shaders)(struct vk_command_buffer *vk_cmd,
                                       uint32_t stage_count,
                                       const mesa_shader_stage *stages,

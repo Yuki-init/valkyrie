@@ -285,7 +285,8 @@ emit_tiler_ctx_descs(struct panvk_cmd_buffer *cmdbuf)
       STATIC_ASSERT(
          !(pan_size(TILER_CONTEXT) & (pan_alignment(TILER_CONTEXT) - 1)));
 
-      memcpy(&ctxs[i], &batch->tiler.ctx_templ, sizeof(*ctxs));
+      panvk_per_arch(cmd_init_layer_tiler_ctx)(&ctxs[i],
+                                               &batch->tiler.ctx_templ, i);
    }
 }
 
@@ -343,9 +344,12 @@ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
           sizeof(batch->tiler.heap_templ));
 
 out_set_layer_ctx:
-   if (PAN_ARCH >= 9)
+   if (PAN_ARCH >= 9) {
+      /* The context of layer_idx starts at layer_idx, see
+       * cmd_init_layer_tiler_ctx(). */
       batch->tiler.ctx.valhall.desc = tiler_desc;
-   else
+      batch->tiler.ctx.valhall.layer_offset = layer_idx;
+   } else
       batch->tiler.ctx.bifrost.desc = tiler_desc;
 
    return VK_SUCCESS;

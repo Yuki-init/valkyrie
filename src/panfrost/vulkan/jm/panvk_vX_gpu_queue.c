@@ -179,7 +179,8 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
          struct mali_tiler_context_packed *ctxs = batch->tiler.ctx_descs.cpu;
 
          for (uint32_t i = 0; i < batch->fb.layer_count; i++)
-            memcpy(&ctxs[i], &batch->tiler.ctx_templ, sizeof(*ctxs));
+            panvk_per_arch(cmd_init_layer_tiler_ctx)(
+               &ctxs[i], &batch->tiler.ctx_templ, i);
       }
 
       /* We don't keep track of BO <-> job relationship, so let's just flush the
