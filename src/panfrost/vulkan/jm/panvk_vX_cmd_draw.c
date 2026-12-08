@@ -240,6 +240,14 @@ emit_vs_attrib(struct panvk_cmd_buffer *cmdbuf, uint32_t attrib_idx,
    pan_pack(desc, ATTRIBUTE, cfg) {
       cfg.offset = attrib_info->offset;
 
+      /* The hardware instance offset is left at zero (see
+       * panvk_emit_tiler_primitive()): Mali applies it before the instance
+       * divisor, so firstInstance is added here as firstInstance * stride, as
+       * the CSF backend does. Indirect draws get it from the draw helper.
+       */
+      if (per_instance)
+         cfg.offset += cmdbuf->state.gfx.vi.base_instance * stride;
+
       cfg.format = GENX(pan_format_from_pipe_format)(f)->hw;
       cfg.table = 0;
       cfg.buffer_index = buf_idx;
@@ -1335,7 +1343,12 @@ panvk_emit_tiler_primitive(struct panvk_cmd_buffer *cmdbuf,
       }
 
       cfg.base_vertex_offset = draw->info.vertex.base;
-      cfg.instance_offset = draw->info.instance.base;
+      /* Zero-based instance ID: Mali adds the instance offset before the
+       * instance divisor, which is wrong for divisors other than 1. The
+       * per-instance attribute offsets and the base_instance sysval carry
+       * firstInstance instead.
+       */
+      cfg.instance_offset = 0;
       cfg.index_count = draw->info.vertex.count;
 #else
       cfg.primitive_index_writeback = fs_reads_primitive_id;
@@ -2230,9 +2243,45 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
    cmdbuf->state.gfx.fs.required =
       fs_required(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state);
 
+   /* firstInstance is only known on the GPU: emit the attribute descriptors
+    * with base instance 0 in a fresh driver set and let the draw helper add
+    * firstInstance * stride to the ones that change with it.
+    */
+   cmdbuf->state.gfx.vi.base_instance = 0;
+   gfx_state_set_dirty(cmdbuf, BASE_INSTANCE);
+
    result = prepare_draw(cmdbuf, draw);
    if (result != VK_SUCCESS)
       return;
+
+   const uint32_t attribs_mask =
+      cmdbuf->state.gfx.vi.attribs_changing_on_base_instance;
+   uint64_t attribs_dev_addr = 0, attrib_infos_dev_addr = 0;
+   if (attribs_mask) {
+      const struct vk_dynamic_graphics_state *dyns =
+         &cmdbuf->vk.dynamic_graphics_state;
+      struct pan_ptr infos = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc,
+         MAX_VS_ATTRIBS * sizeof(struct libpan_draw_helper_attrib_info), 8);
+      if (!infos.gpu)
+         return;
+
+      struct libpan_draw_helper_attrib_info *info = infos.cpu;
+      u_foreach_bit(i, attribs_mask) {
+         const struct vk_vertex_attribute_state *attrib =
+            &dyns->vi->attributes[i];
+         info[i] = (struct libpan_draw_helper_attrib_info){
+            .base_offset = attrib->offset,
+            .stride = dyns->vi_binding_strides[attrib->binding],
+         };
+      }
+
+      /* The attribute descriptors are the first MAX_VS_ATTRIBS entries of
+       * the VS driver set (prepare_vs_driver_set()).
+       */
+      attribs_dev_addr = cmdbuf->state.gfx.vs.desc.driver_set.dev_addr;
+      attrib_infos_dev_addr = infos.gpu;
+   }
 
    struct panvk_batch *batch = cmdbuf->cur_batch;
    struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
@@ -2281,6 +2330,9 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
             .first_vertex_sysval = first_vertex_sysval,
             .first_instance_sysval = first_instance_sysval,
             .index_size = draw->info.index.index_size,
+            .attribs = attribs_dev_addr,
+            .attrib_infos = attrib_infos_dev_addr,
+            .attribs_mask = attribs_mask,
          };
          panlib_draw_indexed_indirect_helper_struct(&precomp_ctx, indirect_grid,
                                                     indirect_barrier, args);
@@ -2290,6 +2342,9 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
             .idvs_job = draw->jobs.idvs.gpu,
             .first_vertex_sysval = first_vertex_sysval,
             .first_instance_sysval = first_instance_sysval,
+            .attribs = attribs_dev_addr,
+            .attrib_infos = attrib_infos_dev_addr,
+            .attribs_mask = attribs_mask,
          };
          panlib_draw_indirect_helper_struct(&precomp_ctx, indirect_grid,
                                             indirect_barrier, args);
@@ -2313,6 +2368,11 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
    }
 
    clear_dirty_after_draw(cmdbuf);
+
+   /* The driver set now holds this draw's firstInstance (written by the
+    * helper): make the next draw emit its own.
+    */
+   cmdbuf->state.gfx.vi.base_instance = UINT32_MAX;
 #else
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    const struct panvk_shader_variant *vs =

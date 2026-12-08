@@ -32,6 +32,9 @@ struct libpan_draw_helper_attrib_buf_info {
     bool per_instance;
 };
 
+#endif
+
+#if (PAN_ARCH >= 6 && PAN_ARCH <= 9)
 struct libpan_draw_helper_attrib_info {
     uint32_t base_offset;
 

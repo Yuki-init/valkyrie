@@ -634,6 +634,22 @@ panvk_lower_const_store_runs(nir_shader *nir)
    return nir_progress(progress, impl, nir_metadata_none);
 }
 
+#if PAN_ARCH == 9
+static bool
+panvk_add_base_instance(nir_builder *b, nir_intrinsic_instr *intr,
+                        UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_instance_id)
+      return false;
+
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *idx = nir_iadd(b, &intr->def,
+                           nir_load_base_instance(b));
+   nir_def_rewrite_uses_after(&intr->def, idx);
+   return true;
+}
+#endif
+
 static void
 panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
                      nir_shader *nir,
@@ -701,6 +717,19 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
     * This would give us a better place to do panvk-specific lowering.
     */
    NIR_PASS(_, nir, nir_lower_system_values);
+
+#if PAN_ARCH == 9
+   /* The v9 compiler options say instance_id includes the base instance
+    * (the hardware adds the PRIMITIVE instance offset to it), so
+    * nir_lower_system_values() turned InstanceIndex into a bare
+    * load_instance_id. The JM backend keeps the hardware instance offset at
+    * zero, because Mali applies it before the instance divisor, so add
+    * firstInstance back from the sysval here.
+    */
+   if (nir->info.stage == MESA_SHADER_VERTEX)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, panvk_add_base_instance,
+               nir_metadata_control_flow, NULL);
+#endif
 
    nir_lower_compute_system_values_options options = {
       .has_base_workgroup_id = true,

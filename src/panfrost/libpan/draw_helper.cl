@@ -114,14 +114,43 @@ panlib_patch_malloc_vertex_job(global uint8_t *idvs_job,
    }
 }
 
+/* Mali applies the PRIMITIVE instance offset before the instance divisor,
+ * which is wrong for divisors other than 1, so the instance offset stays 0
+ * and firstInstance goes into the offset of every attribute that changes
+ * with it (offset = base_offset + firstInstance * binding stride). The
+ * descriptors are rewritten from base_offset, so running this more than
+ * once (one helper per layer) gives the same result.
+ */
+static void
+panlib_patch_instance_attribs(global struct mali_attribute_packed *attribs,
+                              global struct libpan_draw_helper_attrib_info *infos,
+                              uint32_t attribs_mask, uint32_t first_instance)
+{
+   for (uint32_t i = 0; i < 32; i++) {
+      if (!(attribs_mask & BITFIELD_BIT(i)))
+         continue;
+
+      pan_unpack(&attribs[i], ATTRIBUTE, unpacked);
+      pan_pack(&attribs[i], ATTRIBUTE, cfg) {
+         memcpy(&cfg, &unpacked, sizeof(cfg));
+         cfg.offset = infos[i].base_offset + first_instance * infos[i].stride;
+      }
+   }
+}
+
 KERNEL(1)
 panlib_draw_indirect_helper(
    global VkDrawIndirectCommand *cmd, global uint8_t *idvs_job,
    global uint32_t *first_vertex_sysval,
-   global uint32_t *first_instance_sysval)
+   global uint32_t *first_instance_sysval,
+   global struct mali_attribute_packed *attribs,
+   global struct libpan_draw_helper_attrib_info *attrib_infos,
+   uint32_t attribs_mask)
 {
    panlib_patch_malloc_vertex_job(idvs_job, cmd->vertexCount, cmd->firstVertex,
-                                  cmd->firstInstance, cmd->instanceCount, 0);
+                                  0, cmd->instanceCount, 0);
+   panlib_patch_instance_attribs(attribs, attrib_infos, attribs_mask,
+                                 cmd->firstInstance);
 
    *first_vertex_sysval = cmd->firstVertex;
    *first_instance_sysval = cmd->firstInstance;
@@ -132,14 +161,18 @@ panlib_draw_indexed_indirect_helper(
    global VkDrawIndexedIndirectCommand *cmd, global uint8_t *idvs_job,
    uint64_t index_buffer_ptr,
    global uint32_t *first_vertex_sysval,
-   global uint32_t *first_instance_sysval, uint32_t index_size)
+   global uint32_t *first_instance_sysval, uint32_t index_size,
+   global struct mali_attribute_packed *attribs,
+   global struct libpan_draw_helper_attrib_info *attrib_infos,
+   uint32_t attribs_mask)
 {
    const uint64_t indices =
       index_buffer_ptr + (uint64_t)cmd->firstIndex * index_size;
 
    panlib_patch_malloc_vertex_job(idvs_job, cmd->indexCount, cmd->vertexOffset,
-                                  cmd->firstInstance, cmd->instanceCount,
-                                  indices);
+                                  0, cmd->instanceCount, indices);
+   panlib_patch_instance_attribs(attribs, attrib_infos, attribs_mask,
+                                 cmd->firstInstance);
 
    *first_vertex_sysval = cmd->vertexOffset;
    *first_instance_sysval = cmd->firstInstance;
