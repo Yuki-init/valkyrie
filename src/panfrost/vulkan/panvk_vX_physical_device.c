@@ -819,7 +819,7 @@ get_api_version()
    if (version_override)
       return version_override;
 
-   if (PAN_ARCH >= 10)
+   if (PAN_ARCH == 7 || PAN_ARCH >= 10)
       return VK_MAKE_API_VERSION(0, 1, 4, VK_HEADER_VERSION);
 
    return VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION);
@@ -1036,9 +1036,11 @@ panvk_per_arch(get_physical_device_properties)(
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT,
       .maxSampleMaskWords = 1,
       .timestampComputeAndGraphics =
-         PAN_ARCH >= 10 && device->kmod.dev->props.gpu_can_query_timestamp,
-      .timestampPeriod =
-         PAN_ARCH >= 10 ? panvk_get_gpu_system_timestamp_period(device) : 0,
+         (PAN_ARCH == 7 || PAN_ARCH >= 10) &&
+         device->kmod.dev->props.gpu_can_query_timestamp,
+      .timestampPeriod = PAN_ARCH == 7 || PAN_ARCH >= 10
+                            ? panvk_get_gpu_system_timestamp_period(device)
+                            : 0,
       .maxClipDistances = 0,
       .maxCullDistances = 0,
       .maxCombinedClipAndCullDistances = 0,
