@@ -62,6 +62,13 @@ struct panvk_rendering_state {
     * the application, and may still change (see set_provoking_vertex_mode). */
    bool provoking_vertex_provisional;
 
+#if PAN_ARCH < 10
+   /* LOCAL (JM): between CmdBeginRendering and CmdEndRendering of this
+    * command buffer. In-pass BY_REGION barriers use a primitive barrier
+    * instead of a batch split (see CmdPipelineBarrier2). */
+   bool in_render_pass;
+#endif
+
    enum vk_rp_attachment_flags bound_attachments;
    struct {
       struct panvk_image_view *iviews[MAX_RTS];

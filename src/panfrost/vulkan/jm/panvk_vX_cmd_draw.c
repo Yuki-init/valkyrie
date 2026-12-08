@@ -2906,6 +2906,8 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
 
    if (!cmdbuf->cur_batch)
       panvk_per_arch(cmd_open_batch)(cmdbuf);
+
+   state->render.in_render_pass = true;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2914,6 +2916,8 @@ panvk_per_arch(CmdEndRendering2KHR)(
    UNUSED const VkRenderingEndInfoKHR *pRenderingEndInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+
+   cmdbuf->state.gfx.render.in_render_pass = false;
 
    if (!(cmdbuf->state.gfx.render.flags & VK_RENDERING_SUSPENDING_BIT)) {
       const struct pan_fb_load *fb_load = &cmdbuf->state.gfx.render.fb.load;

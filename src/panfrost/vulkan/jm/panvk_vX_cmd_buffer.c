@@ -34,6 +34,7 @@
 #include "poly/geometry.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_format.h"
+#include "vk_synchronization.h"
 
 static VkResult
 panvk_cmd_prepare_fragment_job(struct panvk_cmd_buffer *cmdbuf, uint64_t fbd)
@@ -426,11 +427,197 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
    return vk_command_buffer_end(&cmdbuf->vk);
 }
 
+#if PAN_ARCH == 9
+/* LOCAL: in-pass barriers without a batch split (Valkyrie V3).
+ *
+ * Closing the batch inside a render pass writes every attachment back to
+ * memory and reloads it in a new batch (plus two more kernel submits and a
+ * GPU drain). A BY_REGION dependency between framebuffer-space stages whose
+ * only writes are attachment writes and whose reads are tile-buffer reads
+ * (input attachments are LD_TILE, see
+ * panvk_vX_nir_lower_input_attachment_loads.c) only needs fragments of later
+ * draws to wait for fragments of earlier draws in the same tile. That is what
+ * the DCD primitive barrier does; CSF PanVK implements every in-pass
+ * BY_REGION barrier that way (csf cmd_fb_barrier). On v9 JM the full-screen
+ * draw is a FULLSCREEN job in the vertex/tiler chain.
+ */
+#define PANVK_FB_STAGES                                                        \
+   (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |                                  \
+    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |                             \
+    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |                              \
+    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT)
+
+#define PANVK_TILE_WRITES                                                      \
+   (VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |                                   \
+    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+
+#define PANVK_TILE_ACCESSES                                                    \
+   (PANVK_TILE_WRITES | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |                \
+    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |                                    \
+    VK_ACCESS_2_COLOR_ATTACHMENT_READ_NONCOHERENT_BIT_EXT |                    \
+    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT)
+
+static bool
+dep_is_tile_local(VkPipelineStageFlags2 src_stages,
+                  VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stages,
+                  VkAccessFlags2 dst_access)
+{
+   src_stages = vk_expand_src_stage_flags2(src_stages);
+   dst_stages = vk_expand_dst_stage_flags2(dst_stages);
+
+   /* TOP_OF_PIPE as a source and BOTTOM_OF_PIPE as a destination are empty
+    * scopes. */
+   src_stages &= ~VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+   dst_stages &= ~VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+
+   if ((src_stages | dst_stages) & ~PANVK_FB_STAGES)
+      return false;
+
+   VkAccessFlags2 src_writes =
+      vk_filter_src_access_flags2(src_stages, src_access);
+   VkAccessFlags2 dst = vk_filter_dst_access_flags2(dst_stages, dst_access);
+
+   /* Only writes into the tile buffer can be made visible in the tile. */
+   if (src_writes & ~PANVK_TILE_WRITES)
+      return false;
+
+   /* Writes in the tile buffer are only visible to tile-buffer accesses; a
+    * sampled or storage read of an attachment reads memory. */
+   if (src_writes && (dst & ~PANVK_TILE_ACCESSES))
+      return false;
+
+   return true;
+}
+
+static bool
+barrier_is_tile_local(const VkDependencyInfo *info)
+{
+   if (!(info->dependencyFlags & VK_DEPENDENCY_BY_REGION_BIT))
+      return false;
+
+   if (info->bufferMemoryBarrierCount)
+      return false;
+
+   for (uint32_t i = 0; i < info->memoryBarrierCount; i++) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+
+      if (!dep_is_tile_local(b->srcStageMask, b->srcAccessMask,
+                             b->dstStageMask, b->dstAccessMask))
+         return false;
+   }
+
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+
+      if (b->oldLayout != b->newLayout ||
+          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex)
+         return false;
+
+      if (!dep_is_tile_local(b->srcStageMask, b->srcAccessMask,
+                             b->dstStageMask, b->dstAccessMask))
+         return false;
+   }
+
+   return true;
+}
+
+/* Emit a full-screen primitive barrier in every enabled layer of the current
+ * batch. Returns false if nothing was emitted and the caller must split the
+ * batch instead. */
+static bool
+cmd_fb_barrier(struct panvk_cmd_buffer *cmdbuf)
+{
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   const struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
+
+   /* Nothing was tiled in this batch yet: earlier batches complete before
+    * this batch's fragment job runs, so there is nothing to order. */
+   if (!batch->vtc_jc.first_tiler)
+      return true;
+
+   if (!batch->fb.desc.gpu || !batch->tiler.ctx_descs.gpu)
+      return false;
+
+   uint32_t view_mask = render->view_mask;
+   uint32_t layer_count =
+      view_mask ? util_bitcount(view_mask) : render->layer_count;
+
+   /* Same job index budget as a draw (see prepare_draw). */
+   if (batch->vtc_jc.job_index + (4 * layer_count) >= UINT16_MAX)
+      return false;
+
+   struct pan_ptr zsd = panvk_cmd_alloc_desc(cmdbuf, DEPTH_STENCIL);
+   struct pan_ptr dcd = panvk_cmd_alloc_desc(cmdbuf, DRAW);
+   if (!zsd.gpu || !dcd.gpu)
+      return false;
+
+   pan_cast_and_pack(zsd.cpu, DEPTH_STENCIL, cfg) {
+      cfg.stencil_test_enable = false;
+      cfg.depth_write_enable = false;
+      cfg.depth_function = MALI_FUNC_ALWAYS;
+   }
+
+   pan_cast_and_pack(dcd.cpu, DRAW, cfg) {
+      cfg.flags_0.allow_forward_pixel_to_kill = false;
+      cfg.flags_0.allow_forward_pixel_to_be_killed = false;
+      cfg.flags_0.primitive_barrier = true;
+      cfg.flags_0.occlusion_query = MALI_OCCLUSION_MODE_DISABLED;
+      cfg.flags_1.sample_mask = 0xFFFF;
+      cfg.flags_1.render_target_mask = 0;
+      cfg.depth_stencil = zsd.gpu;
+   }
+
+   const struct pan_fb_layout *fb = &render->fb.layout;
+   struct mali_scissor_packed scissor;
+   pan_pack(&scissor, SCISSOR, cfg) {
+      cfg.scissor_minimum_x = 0;
+      cfg.scissor_minimum_y = 0;
+      cfg.scissor_maximum_x = MAX2(fb->width_px, 1) - 1;
+      cfg.scissor_maximum_y = MAX2(fb->height_px, 1) - 1;
+   }
+
+   for (uint32_t i = 0; i < layer_count; i++) {
+      uint32_t layer = view_mask ? u_bit_scan(&view_mask) : i;
+      struct pan_ptr job = panvk_cmd_alloc_desc(cmdbuf, FULLSCREEN_JOB);
+      if (!job.gpu)
+         return false;
+
+      memset(job.cpu, 0, pan_size(FULLSCREEN_JOB));
+
+      pan_section_pack(job.cpu, FULLSCREEN_JOB, PRIMITIVE, cfg) {
+         cfg.scissor_array_enable = false;
+      }
+      pan_section_pack(job.cpu, FULLSCREEN_JOB, DCD, cfg) {
+         cfg.address = dcd.gpu;
+      }
+      pan_section_pack(job.cpu, FULLSCREEN_JOB, TILER, cfg) {
+         cfg.address =
+            batch->tiler.ctx_descs.gpu + (pan_size(TILER_CONTEXT) * layer);
+      }
+      memcpy(pan_section_ptr(job.cpu, FULLSCREEN_JOB, SCISSOR), &scissor,
+             pan_size(SCISSOR));
+
+      pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_FULLSCREEN, false, false, 0,
+                     0, &job, false);
+      util_dynarray_append(&batch->jobs, job.cpu);
+   }
+
+   return true;
+}
+#endif
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                     const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+
+#if PAN_ARCH == 9
+   if (cmdbuf->cur_batch && cmdbuf->state.gfx.render.in_render_pass &&
+       !PANVK_DEBUG(NO_FB_BARRIER) && barrier_is_tile_local(pDependencyInfo) &&
+       cmd_fb_barrier(cmdbuf))
+      return;
+#endif
 
    /* Caches are flushed/invalidated at batch boundaries for now, nothing to do
     * for memory barriers assuming we implement barriers with the creation of a
