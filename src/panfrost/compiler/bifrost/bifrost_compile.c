@@ -1363,7 +1363,10 @@ bi_emit_ld_tile(bi_builder *b, nir_intrinsic_instr *instr)
                                regfmt, nr - 1);
    I->z_stencil = bi_is_zs(sem.location);
 
-   if (instr->intrinsic == nir_intrinsic_load_tile_res_pan)
+   /* The wait-for-resource flow only exists from v10 on (va_insert_flow
+    * asserts it); on v9 the load falls back to the plain wait. */
+   if (instr->intrinsic == nir_intrinsic_load_tile_res_pan &&
+       b->shader->arch >= 10)
       I->wait_resource = true;
 
    bi_emit_cached_split(b, dest, size * nr);
