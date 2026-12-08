@@ -12,8 +12,12 @@
 
 struct panvk_priv_bo;
 
+struct panvk_device_memory;
+
 struct panvk_buffer {
    struct vk_buffer vk;
+   struct panvk_device_memory *mem;
+   uint64_t mem_offset;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_buffer, vk.base, VkBuffer,

@@ -20,6 +20,7 @@
 #include "panvk_cmd_meta.h"
 #include "panvk_cmd_precomp.h"
 #include "panvk_device.h"
+#include "panvk_device_memory.h"
 #include "panvk_entrypoints.h"
 #include "panvk_image.h"
 #include "panvk_image_view.h"
@@ -43,6 +44,7 @@
 
 struct panvk_draw_data {
    struct panvk_draw_info info;
+   bool cpu_index_bounds;
    unsigned vertex_range;
    unsigned padded_vertex_count;
    struct mali_invocation_packed invocation;
@@ -86,7 +88,7 @@ static bool
 is_indirect_draw(const struct panvk_draw_data *draw)
 {
    return draw->info.indirect.buffer_dev_addr != 0 ||
-          draw->info.index.index_size != 0;
+          (draw->info.index.index_size != 0 && !draw->cpu_index_bounds);
 }
 
 static bool
@@ -919,6 +921,13 @@ panvk_emit_tiler_primitive(struct panvk_cmd_buffer *cmdbuf,
 
       /* In case of indirect draw, the descriptor will be patched at runtime */
       cfg.index_count = is_indirect_draw(draw) ? 1 : draw->info.vertex.count;
+
+      if (draw->cpu_index_bounds) {
+         cfg.indices = draw->info.index.buffer_dev_addr +
+                       draw->info.index.offset * draw->info.index.index_size;
+         cfg.base_vertex_offset =
+            (int64_t)draw->info.vertex.base - draw->info.vertex.raw_offset;
+      }
 
       cfg.low_depth_cull = cfg.high_depth_cull =
          vk_rasterization_state_depth_clip_enable(rs);
@@ -1769,6 +1778,87 @@ panvk_per_arch(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount,
    panvk_cmd_draw(cmdbuf, &draw);
 }
 
+#define INDEX_MINMAX(bits)                                                     \
+   static void index_minmax_u##bits(const void *data, uint32_t count,         \
+                                    bool restart, uint32_t *min,              \
+                                    uint32_t *max)                            \
+   {                                                                          \
+      const uint##bits##_t *idx = data;                                       \
+      for (uint32_t i = 0; i < count; i++) {                                  \
+         if (restart && idx[i] == UINT##bits##_MAX)                           \
+            continue;                                                         \
+         *min = MIN2(*min, idx[i]);                                           \
+         *max = MAX2(*max, idx[i]);                                           \
+      }                                                                       \
+   }
+
+INDEX_MINMAX(8)
+INDEX_MINMAX(16)
+INDEX_MINMAX(32)
+
+static bool
+cmd_draw_indexed_cpu_bounds(struct panvk_cmd_buffer *cmdbuf,
+                            uint32_t index_count, uint32_t instance_count,
+                            uint32_t first_index, int32_t vertex_offset,
+                            uint32_t first_instance)
+{
+   const struct panvk_instance *instance =
+      to_panvk_instance(cmdbuf->vk.base.device->physical->instance);
+   const struct panvk_buffer *buf = cmdbuf->state.gfx.ib.buf;
+   const uint32_t isz = cmdbuf->state.gfx.ib.index_size;
+   const VkBufferUsageFlags2 gpu_writes =
+      VK_BUFFER_USAGE_2_TRANSFER_DST_BIT |
+      VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT |
+      VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT;
+
+   if (!instance->drirc.performance.cpu_index_bounds)
+      return false;
+
+   if (!cmdbuf->one_time_submit || !buf || !buf->mem ||
+       !buf->mem->addr.host || (buf->vk.usage & gpu_writes) ||
+       (uint64_t)(first_index + index_count) * isz >
+          cmdbuf->state.gfx.ib.size)
+      return false;
+
+   const uint8_t *idx = (const uint8_t *)buf->mem->addr.host + buf->mem_offset +
+                        cmdbuf->state.gfx.ib.offset +
+                        (uint64_t)first_index * isz;
+   const bool restart =
+      cmdbuf->vk.dynamic_graphics_state.ia.primitive_restart_enable;
+   uint32_t min = UINT32_MAX, max = 0;
+
+   if (isz == 4)
+      index_minmax_u32(idx, index_count, restart, &min, &max);
+   else if (isz == 2)
+      index_minmax_u16(idx, index_count, restart, &min, &max);
+   else
+      index_minmax_u8(idx, index_count, restart, &min, &max);
+
+   if (min > max)
+      return true;
+
+   const uint32_t range = max - min + 1;
+   struct panvk_draw_data draw = {
+      .info = {
+         .index = panvk_draw_info_index(cmdbuf, first_index),
+         .vertex.base = vertex_offset,
+         .vertex.raw_offset = min + vertex_offset,
+         .vertex.count = index_count,
+         .instance.base = first_instance,
+         .instance.count = instance_count,
+         .prim = panvk_get_client_prim(cmdbuf),
+      },
+      .cpu_index_bounds = true,
+      .vertex_range = range,
+      .padded_vertex_count =
+         padded_vertex_count(cmdbuf, range, instance_count),
+   };
+
+   panvk_cmd_draw(cmdbuf, &draw);
+   return true;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
                                uint32_t indexCount, uint32_t instanceCount,
@@ -1783,6 +1873,10 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
    /* gl_BaseInstance is a signed integer, and it should expose the value of
     * firstInstnace. */
    assert(firstInstance < INT32_MAX);
+
+   if (cmd_draw_indexed_cpu_bounds(cmdbuf, indexCount, instanceCount,
+                                   firstIndex, vertexOffset, firstInstance))
+      return;
 
    struct pan_ptr indirect_index_alloc = panvk_cmd_alloc_dev_mem(
       cmdbuf, desc, sizeof(struct VkDrawIndexedIndirectCommand), 8);

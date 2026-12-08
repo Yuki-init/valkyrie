@@ -76,6 +76,7 @@ struct panvk_cmd_event_op {
 
 struct panvk_cmd_buffer {
    struct vk_command_buffer vk;
+   bool one_time_submit;
 
    struct panvk_pool desc_pool;
    struct panvk_pool varying_pool;
