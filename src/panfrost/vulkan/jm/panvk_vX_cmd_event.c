@@ -26,6 +26,8 @@ panvk_add_set_event_operation(struct panvk_cmd_buffer *cmdbuf,
       .event = event,
    };
 
+   panvk_cmd_jm_add_frag_dep(cmdbuf);
+
    if (cmdbuf->cur_batch == NULL) {
       /* No open batch, let's create a new one so this operation happens in
        * the right order.
@@ -51,6 +53,8 @@ panvk_add_wait_event_operation(struct panvk_cmd_buffer *cmdbuf,
       .type = PANVK_EVENT_OP_WAIT,
       .event = event,
    };
+
+   panvk_cmd_jm_add_frag_dep(cmdbuf);
 
    if (cmdbuf->cur_batch == NULL) {
       /* No open batch, let's create a new one and have it wait for this event. */

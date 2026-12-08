@@ -612,6 +612,18 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
       goto err_free_priv_bos;
 #endif
 
+#if PAN_ARCH == 9
+   if (!PANVK_DEBUG(NO_BATCH_OVERLAP)) {
+      result = panvk_priv_bo_create(
+         device, 128 * 1024 * 1024,
+         PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT,
+         VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, "Tiler Heap (alternate)",
+         &device->tiler_heap_alt);
+      if (result != VK_SUCCESS)
+         goto err_free_priv_bos;
+   }
+#endif
+
    result = panvk_priv_bo_create(
       device, pan_sample_positions_buffer_size(),
       panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_WB_MMAP),
@@ -728,6 +740,7 @@ err_free_priv_bos:
    simple_mtx_destroy(&device->poly_heap.init_lock);
 #endif
    panvk_priv_bo_unref(device->tiler_heap);
+   panvk_priv_bo_unref(device->tiler_heap_alt);
    panvk_device_cleanup_mempools(device);
    vk_free(&device->vk.alloc, device->dump_region_size);
    pan_kmod_vm_destroy(device->kmod.vm);
@@ -776,6 +789,7 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
    simple_mtx_destroy(&device->poly_heap.init_lock);
 #endif
    panvk_priv_bo_unref(device->tiler_heap);
+   panvk_priv_bo_unref(device->tiler_heap_alt);
    panvk_priv_bo_unref(device->sample_positions);
    panvk_device_cleanup_mempools(device);
    vk_free(&device->vk.alloc, device->dump_region_size);

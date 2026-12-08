@@ -108,6 +108,8 @@ panvk_per_arch(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
                                   uint32_t queryCount)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+   /* Query commands execute in submission order. */
+   panvk_cmd_jm_add_frag_dep(cmd);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
 
    if (queryCount == 0)
@@ -122,6 +124,8 @@ panvk_per_arch(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
                                    VkQueryPool queryPool, uint32_t query)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+   /* Query commands execute in submission order. */
+   panvk_cmd_jm_add_frag_dep(cmd);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
    const uint32_t n_views =
       MAX2(1, util_bitcount(cmd->state.gfx.render.view_mask));
@@ -154,6 +158,8 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
                                         uint32_t index)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+   /* Query commands execute in submission order. */
+   panvk_cmd_jm_add_frag_dep(cmd);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
    const uint32_t n_views =
       MAX2(1, util_bitcount(cmd->state.gfx.render.view_mask));
@@ -203,6 +209,8 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
                                       uint32_t index)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+   /* Query commands execute in submission order. */
+   panvk_cmd_jm_add_frag_dep(cmd);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
    const uint32_t n_views =
       MAX2(1, util_bitcount(cmd->state.gfx.render.view_mask));
@@ -275,6 +283,8 @@ panvk_per_arch(CmdCopyQueryPoolResults)(
    VkDeviceSize stride, VkQueryResultFlags flags)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+   /* Query commands execute in submission order. */
+   panvk_cmd_jm_add_frag_dep(cmd);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
    VK_FROM_HANDLE(panvk_buffer, dst_buffer, dstBuffer);
 

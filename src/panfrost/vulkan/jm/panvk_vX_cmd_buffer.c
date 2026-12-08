@@ -80,7 +80,9 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
    if (!batch->fb.desc.gpu && !batch->vtc_jc.first_job) {
       if (util_dynarray_num_elements(&batch->event_ops,
                                      struct panvk_cmd_event_op) == 0) {
-         /* Content-less batch, let's drop it */
+         /* Content-less batch, let's drop it. A dependency it was carrying
+          * applies to the next batch. */
+         cmdbuf->state.jm_no_frag_dep &= batch->no_frag_dep;
          vk_free(&cmdbuf->vk.pool->alloc, batch);
       } else {
          /* Batch has no jobs but is needed for synchronization, let's add a
@@ -330,6 +332,15 @@ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
    }
 
    uint32_t layer_count = cmdbuf->state.gfx.render.layer_count;
+
+   /* Alternate the tiler heap between tiling batches: the tiler of the next
+    * batch can then run while the fragment job of this one still reads its
+    * heap. Reuse of a heap is ordered by the kernel's implicit fences on the
+    * heap BO, which every submit of the batch lists. */
+   batch->tiler_heap = dev->tiler_heap;
+   if (dev->tiler_heap_alt && (cmdbuf->state.jm_tiler_heap_idx++ & 1))
+      batch->tiler_heap = dev->tiler_heap_alt;
+
    batch->tiler.heap_desc = panvk_cmd_alloc_desc(cmdbuf, TILER_HEAP);
    batch->tiler.ctx_descs =
       panvk_cmd_alloc_desc_array(cmdbuf, layer_count, TILER_CONTEXT);
@@ -340,9 +351,9 @@ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
       batch->tiler.ctx_descs.gpu + (pan_size(TILER_CONTEXT) * layer_idx);
 
    pan_pack(&batch->tiler.heap_templ, TILER_HEAP, cfg) {
-      cfg.size = pan_kmod_bo_size(dev->tiler_heap->bo);
-      cfg.base = dev->tiler_heap->addr.dev;
-      cfg.bottom = dev->tiler_heap->addr.dev;
+      cfg.size = pan_kmod_bo_size(batch->tiler_heap->bo);
+      cfg.base = batch->tiler_heap->addr.dev;
+      cfg.bottom = batch->tiler_heap->addr.dev;
       cfg.top = cfg.base + cfg.size;
    }
 
@@ -375,6 +386,8 @@ panvk_per_arch(cmd_open_batch)(struct panvk_cmd_buffer *cmdbuf)
    cmdbuf->cur_batch->job_tmpl_blob = UTIL_DYNARRAY_INIT;
    cmdbuf->cur_batch->job_tmpl_sizes = UTIL_DYNARRAY_INIT;
    assert(cmdbuf->cur_batch);
+   cmdbuf->cur_batch->no_frag_dep = cmdbuf->state.jm_no_frag_dep;
+   cmdbuf->state.jm_no_frag_dep = true;
    return cmdbuf->cur_batch;
 }
 
@@ -606,6 +619,85 @@ cmd_fb_barrier(struct panvk_cmd_buffer *cmdbuf)
 }
 #endif
 
+/* LOCAL (Valkyrie V4): does a dependency order work that may run in the
+ * fragment job chain before vertex/tiler work of a batch that also has a
+ * fragment job? Only then must the next batch's vertex/tiler chain wait for
+ * the fragment jobs submitted before it (see panvk_queue_submit_batch).
+ *
+ * Source side: stages that only ever run in vertex/tiler chains need no wait,
+ * those chains run in submission order. Destination side: fragment stages
+ * run in the fragment job, which runs after earlier fragment jobs (one job
+ * slot, in order). Compute dispatches always get a batch of their own with no
+ * fragment job, whose chain always waits for earlier fragment work, and so do
+ * the vk_meta transfer operations done with compute; the graphics ones only
+ * read host-written data in their vertex/tiler chain. So compute and transfer
+ * destinations are covered too (ALL_TRANSFER expands to acceleration
+ * structure copies as well, which PanVK does not have). What is left
+ * (indirect, index and vertex input, the pre-rasterization shaders,
+ * ALL_COMMANDS, anything else) waits. */
+#define PANVK_VTC_ONLY_STAGES                                                  \
+   (VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |                                      \
+    VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |                                    \
+    VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |                                     \
+    VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |                                      \
+    VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |                           \
+    VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |                                    \
+    VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |                      \
+    VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |                   \
+    VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |                                  \
+    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |                                   \
+    VK_PIPELINE_STAGE_2_HOST_BIT)
+
+#define PANVK_FRAG_CHAIN_DST_STAGES                                            \
+   (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |                                  \
+    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |                             \
+    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |                              \
+    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |                          \
+    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |                                   \
+    VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |                                     \
+    VK_PIPELINE_STAGE_2_COPY_BIT |                                             \
+    VK_PIPELINE_STAGE_2_RESOLVE_BIT |                                          \
+    VK_PIPELINE_STAGE_2_BLIT_BIT |                                             \
+    VK_PIPELINE_STAGE_2_CLEAR_BIT |                                            \
+    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR |                  \
+    VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |                                   \
+    VK_PIPELINE_STAGE_2_HOST_BIT)
+
+static bool
+dep_needs_frag_to_vtc_wait(VkPipelineStageFlags2 src_stages,
+                           VkPipelineStageFlags2 dst_stages)
+{
+   src_stages = vk_expand_src_stage_flags2(src_stages);
+   dst_stages = vk_expand_dst_stage_flags2(dst_stages);
+
+   return (src_stages & ~PANVK_VTC_ONLY_STAGES) &&
+          (dst_stages & ~PANVK_FRAG_CHAIN_DST_STAGES);
+}
+
+static bool
+barrier_needs_frag_to_vtc_wait(const VkDependencyInfo *info)
+{
+   for (uint32_t i = 0; i < info->memoryBarrierCount; i++) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      if (dep_needs_frag_to_vtc_wait(b->srcStageMask, b->dstStageMask))
+         return true;
+   }
+
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; i++) {
+      const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      if (dep_needs_frag_to_vtc_wait(b->srcStageMask, b->dstStageMask))
+         return true;
+   }
+
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      if (dep_needs_frag_to_vtc_wait(b->srcStageMask, b->dstStageMask))
+         return true;
+   }
+
+   return false;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                     const VkDependencyInfo *pDependencyInfo)
@@ -619,6 +711,8 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
       return;
 #endif
 
+   if (barrier_needs_frag_to_vtc_wait(pDependencyInfo))
+      panvk_cmd_jm_add_frag_dep(cmdbuf);
    /* Caches are flushed/invalidated at batch boundaries for now, nothing to do
     * for memory barriers assuming we implement barriers with the creation of a
     * new batch.
@@ -774,6 +868,8 @@ panvk_per_arch(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 
    vk_command_buffer_begin(&cmdbuf->vk, pBeginInfo);
+   /* Work submitted before this command buffer is unknown here. */
+   panvk_cmd_jm_add_frag_dep(cmdbuf);
    cmdbuf->one_time_submit =
       pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 

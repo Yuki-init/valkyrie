@@ -192,12 +192,55 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
     * make sure things are GPU-visible. */
    pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
 
+#if PAN_ARCH == 9
+   /* LOCAL (Valkyrie V4): let the vertex/tiler chain of this batch run while
+    * the fragment jobs of earlier batches still run, when nothing recorded
+    * between them asks for that order (batch->no_frag_dep).
+    *
+    * in_fences[0] is queue->sync, the last job submitted: drop it. The kernel
+    * also orders every job after all earlier jobs that list one of its BOs
+    * (implicit fences, always "write"), and the descriptor pool, sample
+    * position and attachment BOs are shared between batches, so the chain
+    * only lists its tiler heap: the next batch that uses that heap then waits
+    * for this batch's fragment job, which reads it. Mappings stay alive
+    * without the list (Vulkan forbids freeing memory the GPU still uses).
+    *
+    * Only batches with a fragment job do this: that job waits for this chain
+    * and runs after earlier fragment jobs (one job slot, in order), so
+    * queue->sync still signals after all work submitted so far once the batch
+    * is submitted. */
+   uint32_t vtc_heap_bo;
+   uint32_t *vtc_bos = bos, *vtc_in_fences = in_fences;
+   unsigned vtc_nr_bos = nr_bos, vtc_nr_in_fences = nr_in_fences;
+   bool vtc_indep = batch->no_frag_dep && batch->vtc_jc.first_job &&
+                    batch->frag_jc.first_job && !batch->issued &&
+                    !util_dynarray_num_elements(&batch->event_ops,
+                                                struct panvk_cmd_event_op) &&
+                    !cmdbuf->state.uses_poly_heap &&
+                    dev->tiler_heap_alt && nr_in_fences >= 1 &&
+                    in_fences[0] == queue->sync;
+   if (vtc_indep) {
+      vtc_in_fences++;
+      vtc_nr_in_fences--;
+      if (batch->tiler_heap) {
+         vtc_heap_bo = pan_kmod_bo_handle(batch->tiler_heap->bo);
+         vtc_bos = &vtc_heap_bo;
+         vtc_nr_bos = 1;
+      } else {
+         vtc_nr_bos = 0;
+      }
+   }
+#else
+   uint32_t *vtc_bos = bos, *vtc_in_fences = in_fences;
+   unsigned vtc_nr_bos = nr_bos, vtc_nr_in_fences = nr_in_fences;
+#endif
+
    if (batch->vtc_jc.first_job) {
       struct drm_panfrost_submit submit = {
-         .bo_handles = (uintptr_t)bos,
-         .bo_handle_count = nr_bos,
-         .in_syncs = (uintptr_t)in_fences,
-         .in_sync_count = nr_in_fences,
+         .bo_handles = (uintptr_t)vtc_bos,
+         .bo_handle_count = vtc_nr_bos,
+         .in_syncs = (uintptr_t)vtc_in_fences,
+         .in_sync_count = vtc_nr_in_fences,
          .out_sync = queue->sync,
          .jc = batch->vtc_jc.first_job,
          .requirements =
@@ -399,7 +442,7 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
                            panvk_pool_num_bos(&cmdbuf->tls_pool) +
                            batch->fb.bo_count + (batch->blit.src ? 1 : 0) +
                            (batch->blit.dst ? 1 : 0) +
-                           (batch->vtc_jc.first_tiler ? 1 : 0) + 1;
+                           (batch->tiler_heap ? 1 : 0) + 1;
          unsigned bo_idx = 0;
          uint32_t bos[nr_bos];
 
@@ -421,8 +464,10 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
          if (batch->blit.dst)
             bos[bo_idx++] = pan_kmod_bo_handle(batch->blit.dst);
 
-         if (batch->vtc_jc.first_tiler)
-            bos[bo_idx++] = pan_kmod_bo_handle(dev->tiler_heap->bo);
+         /* A batch that prepared a tiler context lists its heap even
+          * without tiler jobs: its fragment job points at the context. */
+         if (batch->tiler_heap)
+            bos[bo_idx++] = pan_kmod_bo_handle(batch->tiler_heap->bo);
 
          bos[bo_idx++] = pan_kmod_bo_handle(dev->sample_positions->bo);
          assert(bo_idx == nr_bos);

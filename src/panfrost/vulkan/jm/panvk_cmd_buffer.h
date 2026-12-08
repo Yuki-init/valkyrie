@@ -63,6 +63,14 @@ struct panvk_batch {
    struct util_dynarray job_tmpl_sizes;
    bool issued;
    bool needs_cycle_count;
+
+   /* LOCAL (Valkyrie V4): no dependency recorded between the previous batch
+    * and this one needs this batch's vertex/tiler chain to wait for earlier
+    * fragment work, see panvk_cmd_buffer::state.jm_no_frag_dep. */
+   bool no_frag_dep;
+
+   /* Tiler heap used by this batch (device->tiler_heap or its alternate). */
+   struct panvk_priv_bo *tiler_heap;
 };
 
 enum panvk_cmd_event_op_type {
@@ -93,8 +101,25 @@ struct panvk_cmd_buffer {
       struct panvk_push_constant_state push_constants;
       uint64_t descriptor_buffers[MAX_SETS];
       bool uses_poly_heap;
+
+      /* LOCAL (Valkyrie V4): true when nothing recorded since the last batch
+       * was opened requires the vertex/tiler chain of the next batch to wait
+       * for fragment work submitted before it. Zero (the reset state) is the
+       * conservative value. */
+      bool jm_no_frag_dep;
+
+      /* Picks the tiler heap of the next batch that tiles. */
+      uint32_t jm_tiler_heap_idx;
    } state;
 };
+
+/* Something was recorded that the next batch's vertex/tiler work may depend
+ * on through fragment work of earlier batches. */
+static inline void
+panvk_cmd_jm_add_frag_dep(struct panvk_cmd_buffer *cmdbuf)
+{
+   cmdbuf->state.jm_no_frag_dep = false;
+}
 
 VK_DEFINE_HANDLE_CASTS(panvk_cmd_buffer, vk.base, VkCommandBuffer,
                        VK_OBJECT_TYPE_COMMAND_BUFFER)
