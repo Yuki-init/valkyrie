@@ -30,6 +30,18 @@ copy_to_image_use_gfx_pipeline(struct panvk_image *dst_img)
    if (drm_is_afbc(dst_img->vk.drm_format_mod))
       return true;
 
+#if PAN_ARCH == 9
+   /* The compute copy writes multisampled images with per-sample image
+    * stores, which do not land in the right samples on v9 (dEQP-VK
+    * depth_stencil_msaa_copy and resolve_image *copy_before_resolving read
+    * back wrong samples; shaderStorageImageMultisample is not exposed on v9
+    * either). Render the copy instead: the fragment path writes every
+    * sample.
+    */
+   if (dst_img->vk.samples > VK_SAMPLE_COUNT_1_BIT)
+      return true;
+#endif
+
    return false;
 }
 
