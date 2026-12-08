@@ -248,6 +248,10 @@ struct pan_kmod_dev_props {
    /* Support cycle count and timestamp propagation as job requirement */
    bool gpu_can_query_timestamp;
 
+   /* The GPU cycle counter can be read (shader clock). Unlike the system
+    * timestamp it does not depend on the SoC feeding the GPU. */
+   bool gpu_has_cycle_counter;
+
    /* Cycle counter and timestamp device coherent propogation is enabled */
    bool timestamp_device_coherent;
 

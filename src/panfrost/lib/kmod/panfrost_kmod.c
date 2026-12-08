@@ -292,6 +292,7 @@ panfrost_dev_query_props(struct pan_kmod_dev *dev)
 
    if (pan_kmod_driver_version_at_least(&dev->driver, 1, 3)) {
       props->gpu_can_query_timestamp = true;
+      props->gpu_has_cycle_counter = true;
       props->timestamp_frequency = panfrost_query_raw(
          dev, DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY, true, 0);
 
@@ -299,6 +300,17 @@ panfrost_dev_query_props(struct pan_kmod_dev *dev)
          props->timestamp_cycles_to_ns_factor =
             (double)NSEC_PER_SEC / props->timestamp_frequency;
       }
+
+      /* The GPU timestamp is fed by the SoC. Where the SoC does not feed it
+       * (seen on MT6893: the kernel query and WRITE_VALUE jobs both return
+       * 0 forever) timestamps would all read the same value, so only
+       * advertise them if two reads, an ioctl apart, differ. */
+      uint64_t t0 = panfrost_query_raw(
+         dev, DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP, false, 0);
+      uint64_t t1 = panfrost_query_raw(
+         dev, DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP, false, 0);
+      if (t1 == t0)
+         props->gpu_can_query_timestamp = false;
    }
 
    /* Device coherent timestamps are always enabled on panfrost */

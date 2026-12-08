@@ -101,7 +101,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .KHR_sampler_mirror_clamp_to_edge = true,
       .KHR_sampler_ycbcr_conversion = true,
       .KHR_separate_depth_stencil_layouts = true,
-      .KHR_shader_clock = device->kmod.dev->props.gpu_can_query_timestamp,
+      .KHR_shader_clock = device->kmod.dev->props.gpu_has_cycle_counter,
       .KHR_shader_constant_data = true,
       .KHR_shader_draw_parameters = true,
       .KHR_shader_expect_assume = true,
@@ -651,8 +651,9 @@ panvk_per_arch(get_physical_device_features)(
       .shaderTileImageStencilReadAccess = PAN_ARCH >= 9,
 
       /* VK_KHR_shader_clock */
-      .shaderSubgroupClock = device->kmod.dev->props.gpu_can_query_timestamp,
-      .shaderDeviceClock = device->kmod.dev->props.timestamp_device_coherent,
+      .shaderSubgroupClock = device->kmod.dev->props.gpu_has_cycle_counter,
+      .shaderDeviceClock = device->kmod.dev->props.gpu_can_query_timestamp &&
+                           device->kmod.dev->props.timestamp_device_coherent,
 
       /* VK_KHR_shader_constant_data */
       .shaderConstantData = true,

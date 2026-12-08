@@ -185,6 +185,7 @@ panthor_dev_query_props(struct panthor_kmod_dev *panthor_dev)
 
       /* Access to timstamp from the GPU is always supported on Panthor. */
       .gpu_can_query_timestamp = true,
+      .gpu_has_cycle_counter = true,
 
       .timestamp_frequency = panthor_dev->props.timestamp.timestamp_frequency,
 
