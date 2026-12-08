@@ -1460,7 +1460,11 @@ panvk_emit_tiler_dcd(struct panvk_cmd_buffer *cmdbuf,
          !non_polygon && (rs->cull_mode & VK_CULL_MODE_BACK_BIT) != 0;
 
       cfg.flags_0.multisample_enable = msaa;
-      cfg.flags_1.sample_mask = msaa ? dyns->ms.sample_mask : 0xFFFF;
+      /* Single-sampled rendering still honours bit 0 of the sample mask
+       * (a mask of 0 discards everything); keep all bits set otherwise. */
+      cfg.flags_1.sample_mask =
+         msaa ? dyns->ms.sample_mask
+              : ((dyns->ms.sample_mask & 1) ? 0xFFFF : 0);
 
       cfg.flags_0.aligned_line_ends =
          rs->line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM;
