@@ -181,7 +181,14 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
 
          fbd_info.layer = layer_id;
          fbd_info.frame_shaders = fs;
+#if PAN_ARCH < 9
+         /* Bifrost has one set of 3 pre/post-frame DCDs per layer (the layer
+          * index is a push constant). On Valhall the frame shaders read the
+          * layer from the FBD's frame argument, so every layer shares the
+          * single set that cmd_get_frame_shaders() allocated.
+          */
          fbd_info.frame_shaders.dcd_pointer += layer_id * 3 * pan_size(DRAW);
+#endif
 
          const struct pan_fb_descs fb_descs = {
             .fbd = fbd.cpu,
