@@ -333,13 +333,24 @@ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
 
    uint32_t layer_count = cmdbuf->state.gfx.render.layer_count;
 
-   /* Alternate the tiler heap between tiling batches: the tiler of the next
-    * batch can then run while the fragment job of this one still reads its
+   /* Rotate the tiler heap between tiling batches: the tilers of the next
+    * batches can then run while the fragment job of this one still reads its
     * heap. Reuse of a heap is ordered by the kernel's implicit fences on the
-    * heap BO, which every submit of the batch lists. */
+    * heap BO, which every submit of the batch lists.
+    *
+    * With three heaps, the vertex/tiler chain of batch N+3 waits for the
+    * fragment job of batch N, so at most three jobs of a queue are on the
+    * GPU at once (fragment N running, fragment N+1 queued, vertex/tiler N+2).
+    * panfrost assumes no more than three per address space
+    * (panfrost_mmu_as_get WARN_ON(as_count >= NUM_JOB_SLOTS + 1)); four
+    * heaps went past that and ended in scheduler timeouts on the G77. */
    batch->tiler_heap = dev->tiler_heap;
-   if (dev->tiler_heap_alt && (cmdbuf->state.jm_tiler_heap_idx++ & 1))
-      batch->tiler_heap = dev->tiler_heap_alt;
+   if (dev->tiler_heap_alt_count) {
+      uint32_t idx =
+         cmdbuf->state.jm_tiler_heap_idx++ % (dev->tiler_heap_alt_count + 1);
+      if (idx)
+         batch->tiler_heap = dev->tiler_heap_alt[idx - 1];
+   }
 
    batch->tiler.heap_desc = panvk_cmd_alloc_desc(cmdbuf, TILER_HEAP);
    batch->tiler.ctx_descs =

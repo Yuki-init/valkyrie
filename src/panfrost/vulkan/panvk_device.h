@@ -68,9 +68,11 @@ struct panvk_device {
    } kmod;
 
    struct panvk_priv_bo *tiler_heap;
-   /* LOCAL (Valkyrie V4): second tiler heap on v9 JM, used by every other
-    * tiling batch so consecutive batches can overlap on the GPU. */
-   struct panvk_priv_bo *tiler_heap_alt;
+   /* LOCAL (Valkyrie V4): two more tiler heaps on v9 JM; tiling batches
+    * take tiler_heap and these in turn, so consecutive batches can overlap on
+    * the GPU. See cmd_prepare_tiler_context for why not more. */
+   struct panvk_priv_bo *tiler_heap_alt[2];
+   uint32_t tiler_heap_alt_count;
    struct panvk_priv_bo *sample_positions;
 
    struct {

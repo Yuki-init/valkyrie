@@ -217,7 +217,7 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
                     !util_dynarray_num_elements(&batch->event_ops,
                                                 struct panvk_cmd_event_op) &&
                     !cmdbuf->state.uses_poly_heap &&
-                    dev->tiler_heap_alt && nr_in_fences >= 1 &&
+                    dev->tiler_heap_alt_count && nr_in_fences >= 1 &&
                     in_fences[0] == queue->sync;
    if (vtc_indep) {
       vtc_in_fences++;
