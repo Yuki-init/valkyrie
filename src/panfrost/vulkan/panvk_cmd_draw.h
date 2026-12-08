@@ -217,6 +217,8 @@ struct panvk_cmd_graphics_state {
       uint64_t dev_addr;
       uint64_t size;
       uint8_t index_size;
+      struct panvk_buffer *buf;
+      uint64_t offset;
    } ib;
 
    struct {

@@ -40,7 +40,14 @@ def declare_options():
 
     debug_options = []
     features_options = []
-    performance_options = []
+    performance_options = [
+        B("pan_cpu_index_bounds", True,
+          "Compute the index range of direct indexed draws on the CPU when the "
+          "index buffer is mapped, the GPU cannot write it and the command "
+          "buffer is one-time-submit. Assumes the indices are not written "
+          "after the draw is recorded; disable for apps that do.",
+          c_name="cpu_index_bounds"),
+    ]
 
     drirc_gen.add_common_vk_options(debug_options, features_options, misc_options,
                                     valid_options=VALID_COMMON_VK_OPTIONS)
