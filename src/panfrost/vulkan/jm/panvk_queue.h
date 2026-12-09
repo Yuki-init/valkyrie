@@ -26,6 +26,15 @@ struct panvk_gpu_queue {
     * (medium priority) context. */
    uint32_t jm_ctx;
 
+   /* LOCAL (Valkyrie, v9 batch overlap): copies of the out fences of the
+    * last PANVK_JM_FRAG_HISTORY fragment jobs submitted on this queue, a ring
+    * whose oldest entry is frag_syncs[frag_sync_idx]. An overlapping
+    * vertex/tiler chain waits for that one, see panvk_queue_submit_batch().
+    * All 0 when batch overlap is off. */
+#define PANVK_JM_FRAG_HISTORY 3
+   uint32_t frag_syncs[PANVK_JM_FRAG_HISTORY];
+   uint32_t frag_sync_idx;
+
    /* Merged sync_file of the jobs submitted since we last saw them all
     * signaled. The kernel flags the fence of a job that faulted or got
     * killed by the scheduler timeout with an error, which is how we detect

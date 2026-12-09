@@ -197,11 +197,11 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
     * the fragment jobs of earlier batches still run, when nothing recorded
     * between them asks for that order (batch->no_frag_dep).
     *
-    * in_fences[0] is queue->sync, the last job submitted: drop it. The kernel
-    * also orders every job after all earlier jobs that list one of its BOs
-    * (implicit fences, always "write"), and the descriptor pool, sample
-    * position and attachment BOs are shared between batches, so the chain
-    * only lists its tiler heap: the next batch that uses that heap then waits
+    * in_fences[0] is queue->sync, the last job submitted: replace it with
+    * an older fragment job (below). The kernel also orders every job after
+    * all earlier jobs that list one of its BOs (implicit fences, always
+    * "write"), and the descriptor pool, sample position and attachment BOs
+    * are shared between batches, so the chain only lists its tiler heap: the next batch that uses that heap then waits
     * for this batch's fragment job, which reads it. Mappings stay alive
     * without the list (Vulkan forbids freeing memory the GPU still uses).
     *
@@ -217,11 +217,24 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
                     !util_dynarray_num_elements(&batch->event_ops,
                                                 struct panvk_cmd_event_op) &&
                     !cmdbuf->state.uses_poly_heap &&
-                    dev->tiler_heap_alt_count && nr_in_fences >= 1 &&
+                    queue->frag_syncs[0] && nr_in_fences >= 1 &&
                     in_fences[0] == queue->sync;
    if (vtc_indep) {
-      vtc_in_fences++;
-      vtc_nr_in_fences--;
+      /* The heap ring alone does not bound the jobs on the GPU (RP4-25): a
+       * fragment-only batch (clear, resolve) is ordered after the previous
+       * fragment job only by the shared BOs, and the kernel scheduler lets a
+       * job through as soon as an earlier job of the same slot is scheduled,
+       * not done. Two fragment jobs could then sit on slot 0 while two
+       * chains run on slot 1: four jobs of one address space, one more than
+       * panfrost allows (panfrost_mmu_as_get WARN_ON(as_count >=
+       * NUM_JOB_SLOTS + 1)). So instead of queue->sync the chain waits for
+       * the third-last fragment job: with two fragment jobs on the GPU, the
+       * second chain after them waits for the older one, hence at most three
+       * jobs. When every batch draws (heaps in turn) this is the fence the
+       * heap ring already waits for. in_fences is this batch's own copy and
+       * the fragment job of an overlapping batch only waits on queue->sync,
+       * so it can be changed in place. */
+      in_fences[0] = queue->frag_syncs[queue->frag_sync_idx];
       if (batch->tiler_heap) {
          vtc_heap_bo = pan_kmod_bo_handle(batch->tiler_heap->bo);
          vtc_bos = &vtc_heap_bo;
@@ -301,6 +314,24 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
       ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
       if (ret)
          return vk_queue_set_lost(&queue->vk, "PANFROST_SUBMIT failed: %m");
+
+#if PAN_ARCH == 9
+      /* Every fragment job enters the ring, see vtc_indep above. */
+      if (queue->frag_syncs[0]) {
+         struct drm_syncobj_transfer xfer = {
+            .src_handle = queue->sync,
+            .dst_handle = queue->frag_syncs[queue->frag_sync_idx],
+         };
+
+         ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_SYNCOBJ_TRANSFER, &xfer);
+         if (ret)
+            return vk_queue_set_lost(&queue->vk,
+                                     "SYNCOBJ_TRANSFER failed: %m");
+
+         queue->frag_sync_idx =
+            (queue->frag_sync_idx + 1) % PANVK_JM_FRAG_HISTORY;
+      }
+#endif
 
       VkResult result = panvk_queue_track_job(queue);
       if (result != VK_SUCCESS)
@@ -568,11 +599,41 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
       queue->jm_ctx = ctx_create.handle;
    }
 
+#if PAN_ARCH == 9
+   if (device->tiler_heap_alt_count) {
+      for (uint32_t i = 0; i < PANVK_JM_FRAG_HISTORY; i++) {
+         ret = pan_kmod_sync_create(device->kmod.dev,
+                                    DRM_SYNCOBJ_CREATE_SIGNALED,
+                                    &queue->frag_syncs[i]);
+         if (ret) {
+            result = panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+            goto err_destroy_frag_syncs;
+         }
+      }
+   }
+#endif
+
    queue->pending_jobs_fd = -1;
    simple_mtx_init(&queue->pending_jobs_lock, mtx_plain);
    queue->vk.driver_submit = panvk_per_arch(gpu_queue_submit);
    *out_queue = &queue->vk;
    return VK_SUCCESS;
+
+#if PAN_ARCH == 9
+err_destroy_frag_syncs:
+   for (uint32_t i = 0; i < PANVK_JM_FRAG_HISTORY; i++) {
+      if (queue->frag_syncs[i])
+         pan_kmod_sync_destroy(device->kmod.dev, queue->frag_syncs[i]);
+   }
+   if (queue->jm_ctx) {
+      struct drm_panfrost_jm_ctx_destroy ctx_destroy = {
+         .handle = queue->jm_ctx,
+      };
+
+      pan_kmod_ioctl(device->drm_fd, DRM_IOCTL_PANFROST_JM_CTX_DESTROY,
+                     &ctx_destroy);
+   }
+#endif
 
 err_destroy_sync:
    pan_kmod_sync_destroy(device->kmod.dev, queue->sync);
@@ -601,6 +662,10 @@ void panvk_per_arch(destroy_gpu_queue)(struct vk_queue *vk_queue)
 
       pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_JM_CTX_DESTROY,
                      &ctx_destroy);
+   }
+   for (uint32_t i = 0; i < PANVK_JM_FRAG_HISTORY; i++) {
+      if (queue->frag_syncs[i])
+         pan_kmod_sync_destroy(dev->kmod.dev, queue->frag_syncs[i]);
    }
    pan_kmod_sync_destroy(dev->kmod.dev, queue->sync);
    vk_free(&dev->vk.alloc, queue);
