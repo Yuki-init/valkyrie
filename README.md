@@ -38,10 +38,16 @@ driver, compiler and Vulkan runtime are what made it possible.
 - Mali-G77 (Valhall v9, JM) only. Valkyrie refuses every GPU that is not v9,
   and Mesa's PanVK has no v9 support, so each GPU on a system is driven by
   exactly one of the two.
-- Exposes Vulkan 1.3. Vulkan 1.4 is blocked on GPU timestamps (a kernel-side
-  issue on this SoC) and multiview.
-- dEQP-VK (the Vulkan CTS) on a 1-in-10 sample of the suite: 0 failures,
-  0 crashes, 0 GPU faults on the Mali-G77. The full suite has not been run yet.
+- Exposes Vulkan 1.3. Vulkan 1.4 is blocked on multiview. GPU timestamps
+  also needed a kernel fix on this SoC; it is in the rp4pro kernel
+  (skiretic/rp4pro-linux 4be532176) and not yet in a released image.
+- dEQP-VK (the Vulkan CTS), whole suite, on the Mali-G77 (build 3d2be7f9d95):
+  754,244 pass, 0 crashes, 0 timeouts, 0 GPU faults. One failure:
+  device_mandatory_features, because multiview is not supported yet. One
+  expected failure: conformance_version, because Valkyrie reports conformance
+  version 0.0.0.0 (it is not conformant, see below). One test is skipped: a
+  vertex shader with a do-while loop inside a dynamic loop hangs the GPU job,
+  a compiler issue shared with upstream Mesa.
 - **Not a conformant Vulkan implementation.** It has not been submitted to
   Khronos for conformance and prints a warning saying so. Use it for testing
   and for hobby use, at your own risk.
