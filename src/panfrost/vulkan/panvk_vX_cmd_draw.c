@@ -951,7 +951,7 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
        * oz = minDepth                    if negativeOneToOne is false
        * oz = (maxDepth + minDepth) / 2   if negativeOneToOne is true
        */
-#if PAN_ARCH >= 9
+#if PAN_ARCH >= 10
       set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.x,
                      (0.5f * viewport->width) + viewport->x);
       set_gfx_sysval(cmdbuf, dirty_sysvals, viewport.offset.y,
@@ -963,20 +963,23 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
 
    }
 
-#if PAN_ARCH < 9
+#if PAN_ARCH < 10
    {
       const struct vk_dynamic_graphics_state *dyns =
          &cmdbuf->vk.dynamic_graphics_state;
       const VkViewport *viewport = &dyns->vp.viewports[0];
 
-      /* Bifrost's rectangular line rasterization drops 1px lines lying exactly
-       * on a pixel boundary for some viewport sizes (both candidate columns
-       * are left out, e.g. a vertical line at x = 129.0 in a 258x258
-       * viewport), while it otherwise picks the left/top one. Move
-       * single-sampled non-Bresenham lines up-left by one subpixel (1/256 px),
-       * which is within the rounding allowed when snapping to the subpixel
-       * grid: lines never lie exactly on a boundary anymore, and the ones that
-       * did get the column/row the hardware would normally pick. */
+      /* Bifrost's and Valhall JM's (v9) rectangular line rasterization drops
+       * 1px lines lying exactly on a pixel boundary for some line lengths
+       * (both candidate columns are left out, e.g. a vertical line at
+       * x = 129.0 in a 258x258 viewport), while it otherwise picks the
+       * left/top one. On v9 (Mali-G77) it hits lines whose boundary is 1 or 2
+       * pixels into a 16-pixel tile, for lengths such as 100, 258 or 1000 but
+       * not 256 or 640. Move single-sampled non-Bresenham lines up-left by
+       * one subpixel (1/256 px), which is within the rounding allowed when
+       * snapping to the subpixel grid: lines never lie exactly on a boundary
+       * anymore, and the ones that did get the column/row the hardware would
+       * normally pick. */
       const bool bias_lines =
          u_reduced_prim(info->prim) == MESA_PRIM_LINES &&
          dyns->rs.line.mode != VK_LINE_RASTERIZATION_MODE_BRESENHAM &&
