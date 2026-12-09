@@ -384,11 +384,15 @@ panvk_can_merge_workgroups(nir_shader *nir)
 static void
 panvk_lower_non_uniform(nir_shader *nir, bool allow_merging_workgroups)
 {
-#if PAN_ARCH >= 10
+#if PAN_ARCH >= 9
    /* Accesses that were uniform in the source shader may now be
     * nonuniform. To handle this, we just flag everything as nonuniform and
     * then let nir_opt_non_uniform_access figure out which ones can really be
-    * nonuniform based on divergence analysis
+    * nonuniform based on divergence analysis.
+    *
+    * Workgroup merging is enabled from v9 (panvk_can_merge_workgroups), so
+    * this must run on v9 too: without it, a buffer index that is uniform per
+    * workgroup but differs between merged workgroups is used as if uniform.
     */
    if (allow_merging_workgroups)
       NIR_PASS(_, nir, nir_shader_instructions_pass,
