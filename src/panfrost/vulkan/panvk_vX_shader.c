@@ -654,6 +654,69 @@ panvk_add_base_instance(nir_builder *b, nir_intrinsic_instr *intr,
 }
 #endif
 
+#if PAN_ARCH == 9
+static bool
+panvk_nir_has_loop(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      if (nir_block_get_following_loop(block))
+         return true;
+   }
+   return false;
+}
+
+/* LOCAL (Valkyrie, RP4-22): v9 (pre-v13) Mali runs vertex shader lanes for
+ * vertex IDs the draw never references: IDVS shades vertex IDs in aligned
+ * groups of 4, so a draw whose highest vertex ID is 8280 also runs 8281..8283
+ * (measured with tools/vkbench/probes/trapprobe, research/valkyrie-rp4-22.md).
+ * Their outputs are thrown away, but their attribute fetches past the end of
+ * the vertex buffers return 0, and a loop whose bound comes from an attribute
+ * (dEQP-VK.glsl.loops.special.do_while_dynamic_iterations.dowhile_trap_vertex)
+ * then never ends and the vertex job hangs. Upstream lists that case as
+ * expected Crash on G610/G720 and stops exposing vertex stores before v13 for
+ * the same reason.
+ *
+ * Wrap the body of vertex shaders that can run unbounded (loops) or have side
+ * effects in a check of the vertex ID against per-draw bounds (sysvals, see
+ * panvk_graphics_sysvals::vs). A shader without loops always ends, and the
+ * extra lanes' outputs are never read, so such shaders are left alone (no
+ * cost for the common case). The attribute bound is only used without
+ * vertex-input robustness: with it, a real vertex may fetch out of bounds and
+ * must still run.
+ */
+static bool
+panvk_lower_vs_vertex_guard(nir_shader *nir, bool robust_vertex_inputs)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+
+   if (!panvk_nir_has_loop(impl) && !nir->info.writes_memory)
+      return nir_no_progress(impl);
+
+   nir_cf_list body;
+   nir_cf_list_extract(&body, &impl->body);
+
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *base = load_sysval(&b, graphics, 32, vs.vertex_range_base);
+   nir_def *max = load_sysval(&b, graphics, 32, vs.vertex_range_max);
+   nir_def *alive = nir_uge(&b, max, nir_isub(&b, vid, base));
+
+   if (!robust_vertex_inputs) {
+      nir_def *attrib_max = load_sysval(&b, graphics, 32, vs.vertex_attrib_max);
+      alive = nir_iand(&b, alive, nir_uge(&b, attrib_max, vid));
+   }
+
+   nir_if *nif = nir_push_if(&b, alive);
+   nir_cf_reinsert(&body, b.cursor);
+   b.cursor = nir_after_cf_list(&nif->then_list);
+   nir_pop_if(&b, nif);
+
+   nir_progress(true, impl, nir_metadata_none);
+   nir_shader_gather_info(nir, impl);
+   return true;
+}
+#endif
+
 static void
 panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
                      nir_shader *nir,
@@ -1847,6 +1910,14 @@ panvk_compile_shader(struct panvk_device *dev,
 
          if (v == PANVK_VS_VARIANT_SW)
             panvk_nir_lower_compute_vs(nir);
+
+#if PAN_ARCH == 9
+         if (v == PANVK_VS_VARIANT_HW) {
+            NIR_PASS(_, nir, panvk_lower_vs_vertex_guard,
+                     info->robustness->vertex_inputs !=
+                        VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT);
+         }
+#endif
 
          variant->own_bin = true;
 

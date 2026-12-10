@@ -184,6 +184,21 @@ struct panvk_graphics_sysvals {
       int32_t first_vertex;
       int32_t base_instance;
       uint32_t noperspective_varyings;
+#if PAN_ARCH == 9
+      /* LOCAL (Valkyrie, RP4-22): v9 runs vertex shader lanes for vertex IDs
+       * that are not in the draw (IDVS shades aligned groups of 4 IDs). A
+       * vertex shader with loops ends lanes whose ID is outside these bounds,
+       * see panvk_lower_vs_vertex_guard(). UINT32_MAX = no bound.
+       *  - range: lane alive if (vertex_id - range_base) <= range_max
+       *    (non-indexed direct draws; unbounded otherwise).
+       *  - attrib_max: lane alive if vertex_id <= attrib_max, the last vertex
+       *    whose per-vertex attribute fetches are all in bounds (only in
+       *    shaders without vertex-input robustness).
+       */
+      uint32_t vertex_range_base;
+      uint32_t vertex_range_max;
+      uint32_t vertex_attrib_max;
+#endif
    } vs;
 
    struct {

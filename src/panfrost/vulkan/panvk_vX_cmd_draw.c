@@ -14,7 +14,9 @@
 #include "pan_util.h"
 #include "poly/geometry.h"
 
+#include "util/format/u_format.h"
 #include "vk_android.h"
+#include "vk_format.h"
 #include "vk_render_pass.h"
 
 static enum pan_fb_load_op
@@ -852,6 +854,48 @@ prepare_iam_sysvals(struct panvk_cmd_buffer *cmdbuf, BITSET_WORD *dirty_sysvals)
       set_gfx_sysval(cmdbuf, dirty_sysvals, iam[i], iam[i]);
 }
 
+#if PAN_ARCH == 9
+/* LOCAL (Valkyrie, RP4-22): the last vertex ID for which every per-vertex
+ * attribute the vertex shader reads is inside its vertex buffer, or
+ * UINT32_MAX if there is no such limit (no per-vertex attribute with a stride,
+ * null buffers, or an attribute that is out of bounds even for vertex 0, which
+ * we leave alone). See panvk_lower_vs_vertex_guard().
+ */
+static uint32_t
+vs_vertex_attrib_max(const struct panvk_cmd_buffer *cmdbuf,
+                     const struct panvk_shader_variant *vs)
+{
+   const struct vk_dynamic_graphics_state *dyns =
+      &cmdbuf->vk.dynamic_graphics_state;
+   const struct vk_vertex_input_state *vi = dyns->vi;
+   const uint32_t read =
+      (vs->info.attributes_read & VERT_BIT_GENERIC_ALL) >> VERT_ATTRIB_GENERIC0;
+   uint64_t count = UINT64_MAX;
+
+   u_foreach_bit(i, read & vi->attributes_valid) {
+      const struct vk_vertex_attribute_state *attrib = &vi->attributes[i];
+      const uint32_t b = attrib->binding;
+      const uint32_t stride = dyns->vi_binding_strides[b];
+      const struct panvk_attrib_buf *vb = &cmdbuf->state.gfx.vb.bufs[b];
+
+      if (!(vi->bindings_valid & BITFIELD_BIT(b)) ||
+          vi->bindings[b].input_rate != VK_VERTEX_INPUT_RATE_VERTEX ||
+          stride == 0 || (vb->address == 0 && vb->size == 0))
+         continue;
+
+      const uint64_t end =
+         (uint64_t)attrib->offset +
+         util_format_get_blocksize(vk_format_to_pipe_format(attrib->format));
+      if (vb->size < end)
+         return UINT32_MAX;
+
+      count = MIN2(count, (vb->size - end) / stride + 1);
+   }
+
+   return count > UINT32_MAX ? UINT32_MAX : (uint32_t)(count - 1);
+}
+#endif
+
 /* This value has been selected to get
  * dEQP-VK.draw.renderpass.inverted_depth_ranges.nodepthclamp_deltazero passing.
  */
@@ -870,6 +914,28 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
                   noperspective_varyings);
    set_gfx_sysval(cmdbuf, dirty_sysvals, vs.first_vertex, info->vertex.base);
    set_gfx_sysval(cmdbuf, dirty_sysvals, vs.base_instance, info->instance.base);
+
+#if PAN_ARCH == 9
+   {
+      const struct panvk_shader_variant *hw_vs =
+         cmdbuf->state.gfx.vs.shader
+            ? panvk_hw_vs_variant(cmdbuf->state.gfx.vs.shader)
+            : NULL;
+      /* Only non-indexed direct draws know their exact vertex range here. */
+      const bool exact = !info->index.index_size &&
+                         !info->indirect.buffer_dev_addr &&
+                         info->vertex.count != 0;
+
+      set_gfx_sysval(cmdbuf, dirty_sysvals, vs.vertex_range_base,
+                     exact ? (uint32_t)info->vertex.base : 0);
+      set_gfx_sysval(cmdbuf, dirty_sysvals, vs.vertex_range_max,
+                     exact ? info->vertex.count - 1 : UINT32_MAX);
+      if (hw_vs && shader_uses_sysval(hw_vs, graphics, vs.vertex_attrib_max)) {
+         set_gfx_sysval(cmdbuf, dirty_sysvals, vs.vertex_attrib_max,
+                        vs_vertex_attrib_max(cmdbuf, hw_vs));
+      }
+   }
+#endif
 
 #if PAN_ARCH < 9
    set_gfx_sysval(cmdbuf, dirty_sysvals, vs.raw_vertex_offset,
