@@ -209,6 +209,10 @@ panvk_per_arch(cmd_init_layer_tiler_ctx)(
    struct mali_tiler_context_packed layer_desc;
 
    pan_pack(&layer_desc, TILER_CONTEXT, cfg) {
+      /* Only word 4 is used; the size keeps the pack asserts of a debug
+       * build quiet (the fields are stored minus one). */
+      cfg.fb_width = 1;
+      cfg.fb_height = 1;
       cfg.layer_count = 1;
       cfg.layer_offset = -(int32_t)layer;
    }
