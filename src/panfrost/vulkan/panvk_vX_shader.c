@@ -120,13 +120,22 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
          val = nir_imm_zero(b, 1, 32);
          break;
       } else if (b->shader->info.stage == MESA_SHADER_VERTEX) {
+#if PAN_ARCH == 9
+         /* JM has no view mask in the IDVS job: the draw is issued once per
+          * view (see panvk_cmd_draw() in jm/panvk_vX_cmd_draw.c) and each
+          * copy gets its view index through its own FAUs.
+          */
+         val = load_sysval(b, graphics, bit_size, layer_id);
+         break;
+#else
          /* On v14+ we have real multiview and view_index comes from a preload
-          * in the vertex stage.  On earlier generations, view_index in vertex
-          * shaders gets lowered away by nir_lower_multiview() so we should
-          * never see it here.
+          * in the vertex stage.  On v10-v13, view_index in vertex shaders
+          * gets lowered away by nir_lower_multiview() so we should never see
+          * it here.
           */
          assert(PAN_ARCH >= 14);
          return false;
+#endif
       }
 
       /* For fragment shaders, it's the same as layer_id */
@@ -286,6 +295,47 @@ lower_layer_writes(nir_shader *nir)
    nir_fixup_deref_modes(nir);
 
    return true;
+}
+#endif
+
+#if PAN_ARCH == 9
+/* Multiview on v9 (JM). The IDVS job has no view mask, so a multiview draw is
+ * issued once per view, each copy binning into the tiler context of its view.
+ * That context covers the single layer N (layer_count 1, layer_offset -N, see
+ * cmd_init_layer_tiler_ctx()), which is how layered rendering already works
+ * on v9 JM: the copy for layer N keeps the primitives whose gl_Layer is N.
+ * So make the vertex shader of a multiview pipeline write gl_Layer =
+ * gl_ViewIndex, which panvk_lower_sysvals() turns into the per-copy layer_id
+ * sysval. Application shaders cannot write Layer in a multiview pipeline;
+ * vk_meta's rectangle shader does, with the view each rectangle is for, and
+ * is left alone.
+ */
+static bool
+panvk_nir_lower_jm_multiview(nir_shader *nir)
+{
+   assert(nir->info.stage == MESA_SHADER_VERTEX);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+
+   nir_foreach_shader_out_variable(var, nir) {
+      if (var->data.location == VARYING_SLOT_LAYER)
+         return nir_no_progress(impl);
+   }
+
+   nir_variable *layer_var = nir_variable_create(
+      nir, nir_var_shader_out, glsl_int_type(), "gl_Layer");
+   layer_var->data.location = VARYING_SLOT_LAYER;
+   layer_var->data.interpolation = INTERP_MODE_FLAT;
+
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_pred(block, impl->end_block) {
+      b.cursor = nir_after_block_before_jump(block);
+      nir_store_var(&b, layer_var, nir_load_view_index(&b), 0x1);
+   }
+
+   nir->info.outputs_written |= VARYING_BIT_LAYER;
+
+   return nir_progress(true, impl, nir_metadata_control_flow);
 }
 #endif
 
@@ -1794,7 +1844,10 @@ panvk_compile_shader(struct panvk_device *dev,
          nir_shader *nir =
             clone_nir ? nir_shader_clone(NULL, info->nir) : info->nir;
 
-#if PAN_ARCH >= 9 && PAN_ARCH < 14
+#if PAN_ARCH == 9
+         if (v == PANVK_VS_VARIANT_HW && variant_inputs.view_mask)
+            NIR_PASS(_, nir, panvk_nir_lower_jm_multiview);
+#elif PAN_ARCH >= 10 && PAN_ARCH < 14
          /* TODO: We need a new plan for GS + multiview */
          if (v == PANVK_VS_VARIANT_HW && variant_inputs.view_mask) {
             nir_lower_multiview_options options = {
