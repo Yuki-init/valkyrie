@@ -192,12 +192,17 @@ struct panvk_graphics_sysvals {
 
    struct panvk_input_attachment_info iam[INPUT_ATTACHMENT_MAP_SIZE];
 
-#if PAN_ARCH < 9
+#if PAN_ARCH < 10
    /* gl_Layer on Bifrost is a bit of hack. We have to issue one draw per
     * layer, and filter primitives at the VS level.
+    *
+    * On v9 (JM) this is only read by vertex shaders of multiview pipelines:
+    * the draw is issued once per view and this is gl_ViewIndex of the copy.
     */
    int32_t layer_id;
+#endif
 
+#if PAN_ARCH < 9
    struct {
       aligned_u64 sets[PANVK_DESC_TABLE_GFX_COUNT];
    } desc;

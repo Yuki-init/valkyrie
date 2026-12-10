@@ -2231,12 +2231,17 @@ prepare_draw_layer(struct panvk_cmd_buffer *cmdbuf,
       return result;
 
    draw->info.layer_id = layer;
+#if PAN_ARCH == 9
+   /* Only vertex shaders of multiview pipelines read it (gl_ViewIndex of this
+    * copy of the draw); the FAUs of both stages are emitted per layer below.
+    */
+   cmdbuf->state.gfx.sysvals.layer_id = layer;
+#else
    if (draw->info.layer_id > 0) {
-#if PAN_ARCH != 9
       cmdbuf->state.gfx.sysvals.layer_id = draw->info.layer_id;
       gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
-#endif
    }
+#endif
 
    struct pan_ptr vs_push_uniforms;
    result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
