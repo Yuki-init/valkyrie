@@ -214,8 +214,14 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
       cfg.compute.attribute_offset = 0;
 
       cfg.allow_merging_workgroups = cs->info.cs.allow_merging_workgroups;
-      cfg.task_increment = 1;
-      cfg.task_axis = MALI_TASK_AXIS_Z;
+
+      unsigned task_axis, task_increment;
+      panvk_jm_calc_task_axis_and_increment(
+         to_panvk_physical_device(cmdbuf->vk.base.device->physical),
+         &cs->cs.local_size, cs->info.work_reg_count, &wg_count, indirect,
+         &task_axis, &task_increment);
+      cfg.task_increment = task_increment;
+      cfg.task_axis = task_axis;
    }
 #else
    if (!indirect) {

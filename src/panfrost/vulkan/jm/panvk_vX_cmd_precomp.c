@@ -81,8 +81,14 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
       cfg.compute.fau_count = fau_count;
 
       cfg.allow_merging_workgroups = false;
-      cfg.task_increment = 1;
-      cfg.task_axis = MALI_TASK_AXIS_Z;
+
+      unsigned task_axis, task_increment;
+      panvk_jm_calc_task_axis_and_increment(
+         to_panvk_physical_device(cmdbuf->vk.base.device->physical),
+         &shader->cs.local_size, shader->info.work_reg_count, &dim, false,
+         &task_axis, &task_increment);
+      cfg.task_increment = task_increment;
+      cfg.task_axis = task_axis;
    }
 #else
    pan_pack_work_groups_compute(

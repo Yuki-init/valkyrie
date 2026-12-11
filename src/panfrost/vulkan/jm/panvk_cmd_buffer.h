@@ -25,7 +25,10 @@
 #include "panvk_mempool.h"
 #include "panvk_shader.h"
 
+#include "pan_desc.h"
 #include "pan_jc.h"
+#include "pan_props.h"
+#include "panvk_physical_device.h"
 
 #include "util/list.h"
 
@@ -231,5 +234,59 @@ void panvk_per_arch(cmd_bind_shaders)(struct vk_command_buffer *vk_cmd,
  * so that it can be used in dependencies */
 VkResult panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf,
                                             unsigned *job_id);
+
+
+#if PAN_ARCH >= 9
+/*
+ * Valhall job-manager COMPUTE_JOB: the job manager hands tasks of
+ * task_increment workgroups along task_axis to the shader cores.  The JM
+ * paths used to hardcode axis Z / increment 1, so a 2D dispatch (Z = 1)
+ * became one task and ran on a single core.  Same policy as the CSF path
+ * (csf/panvk_cmd_buffer.h): roughly one task's worth of threads per core.
+ */
+static inline void
+panvk_jm_calc_task_axis_and_increment(const struct panvk_physical_device *phys_dev,
+                                      const struct pan_compute_dim *local_size,
+                                      unsigned work_reg_count,
+                                      const struct pan_compute_dim *wg_dim,
+                                      bool indirect, unsigned *task_axis,
+                                      unsigned *task_increment)
+{
+   const struct pan_kmod_dev_props *props = &phys_dev->kmod.dev->props;
+
+   if (indirect) {
+      /* Dimensions unknown at record time: the increment is clamped by the
+       * job size along the axis, as in the CSF indirect path. */
+      *task_axis = MALI_TASK_AXIS_X;
+      *task_increment = MAX2(pan_calc_workgroups_per_task(local_size, props), 1);
+      return;
+   }
+
+   const unsigned threads_per_core =
+      pan_compute_max_threads_per_core(props, work_reg_count);
+   const unsigned threads_per_wg = local_size->x * local_size->y * local_size->z;
+   const unsigned wg_count[3] = {wg_dim->x, wg_dim->y, wg_dim->z};
+   const unsigned total_wgs = wg_dim->x * wg_dim->y * wg_dim->z;
+   const unsigned total_cores = MAX2(util_bitcount64(phys_dev->compute_core_mask), 1);
+   const unsigned wgs_per_core = DIV_ROUND_UP(total_wgs, total_cores);
+
+   *task_axis = MALI_TASK_AXIS_X;
+   *task_increment = 1;
+   if (!total_wgs || !threads_per_wg)
+      return;
+
+   unsigned threads_per_task =
+      DIV_ROUND_UP(threads_per_core, MAX2(props->max_tasks_per_core, 1));
+   unsigned wgs_per_task = CLAMP(threads_per_task / threads_per_wg, 1, MAX2(wgs_per_core, 1));
+
+   *task_increment = wgs_per_task;
+   for (unsigned i = 0; i < 2; i++) {
+      if (*task_increment <= wg_count[i])
+         break;
+      (*task_axis)++;
+      *task_increment = MAX2(*task_increment / MAX2(wg_count[i], 1), 1);
+   }
+}
+#endif
 
 #endif
